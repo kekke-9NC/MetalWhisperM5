@@ -57,16 +57,16 @@ struct MetalWhisperDecoderStepBenchmark {
         let continuations = Array(tokenizer.encodePrompt(" The next tokens provide a fixed set of beam candidates.", maxTokens: 16).prefix(beamSize))
         try engine.prepareDecoderBenchmark(packs: try readPacks(audioPath), history: history, stepTokens: continuations)
 
-        let denseBytes = model.decBlocks.reduce(model.decTokenEmb_F16.length) { sum, block in
-            sum + block.selfQKV_F16.length + block.selfOut_F16.length + block.crossQ_F16.length
-                + block.crossOut_F16.length + block.fc1_F16.length + block.fc2_F16.length
+        let denseBytes = model.decBlocks.reduce(model.decTokenEmb.buffer.length) { sum, block in
+            sum + block.selfQKV.buffer.length + block.selfOut.buffer.length + block.crossQ.buffer.length
+                + block.crossOut.buffer.length + block.fc1.buffer.length + block.fc2.buffer.length
         }
         let q5Bytes = model.decQ5Blocks.reduce(head.buffer.length) { sum, block in
             sum + block.selfQKV.buffer.length + block.selfOut.buffer.length + block.crossQ.buffer.length
                 + block.crossOut.buffer.length + block.fc1.buffer.length + block.fc2.buffer.length
         }
         print("\(engine.device.name), \(hp.nTextLayer) real layers + LM head, \(history.count) prior tokens per beam")
-        print("Projection weight bytes per path: MPS \(denseBytes), A \(denseBytes - model.decTokenEmb_F16.length + head.buffer.length), B \(q5Bytes)")
+        print("Projection weight bytes per path: MPS \(denseBytes), A \(denseBytes - model.decTokenEmb.buffer.length + head.buffer.length), B \(q5Bytes)")
         print("Cache condition: each timed step streams all 32 layers plus real Cross-KV from \(audioPath.split(separator: "/").last ?? "")")
         print("Rotated A/B order, \(warmups) warmups and \(repeats) timed samples, preparation and checks excluded")
         fflush(nil)
@@ -99,7 +99,7 @@ struct MetalWhisperDecoderStepBenchmark {
     private static func makeReferenceWeights(_ engine: MetalWhisperEngine) -> [Float] {
         let hp = engine.model.hparams
         let weightCount = hp.nVocab * hp.nTextState
-        let half = engine.model.decTokenEmb_F16.contents().assumingMemoryBound(to: Float16.self)
+        let half = engine.model.decTokenEmb.buffer.contents().assumingMemoryBound(to: Float16.self)
         let weights = (0..<weightCount).map { Float(half[$0]) }
         var transposed = [Float](repeating: 0, count: weightCount)
         vDSP_mtrans(weights, 1, &transposed, 1, vDSP_Length(hp.nTextState), vDSP_Length(hp.nVocab))

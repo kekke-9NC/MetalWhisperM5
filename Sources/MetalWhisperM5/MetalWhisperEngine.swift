@@ -173,10 +173,12 @@ private final class MetalWhisperMelPrefetcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "MetalWhisperM5.log-mel", qos: .userInitiated, attributes: .concurrent)
     private let condition = NSCondition()
     private let workers = DispatchGroup()
-    private var ready: [Int: [Float]] = [:]
+    private let detectSilence: Bool
+    private var ready: [Int: (mel: [Float], silent: Bool)] = [:]
     private var scheduled = 0
 
-    init(extractor: WhisperLogMelExtractor) {
+    init(extractor: WhisperLogMelExtractor, detectSilence: Bool) {
+        self.detectSilence = detectSilence
         self.extractor = extractor
     }
 
@@ -187,16 +189,18 @@ private final class MetalWhisperMelPrefetcher: @unchecked Sendable {
             let makeSamples = packs[index].makeSamples
             scheduled += 1
             queue.async(group: workers) {
-                let mel = self.extractor.extractTimeMajor(samples: makeSamples())
+                let samples = makeSamples()
+                let silent = self.detectSilence && WhisperDictionary.isSilent(samples)
+                let mel = self.extractor.extractTimeMajor(samples: samples)
                 self.condition.lock()
-                self.ready[index] = mel
+                self.ready[index] = (mel, silent)
                 self.condition.signal()
                 self.condition.unlock()
             }
         }
     }
 
-    func take(index: Int) -> [Float] {
+    func take(index: Int) -> (mel: [Float], silent: Bool) {
         condition.lock()
         defer { condition.unlock() }
         while ready[index] == nil {
@@ -300,6 +304,7 @@ private final class MetalWhisperProfile {
             crossKVGpuMs: encoderSamples > 0 ? crossKVGpuMs : nil,
             prefillTotalMs: prefillTotalMs,
             decoderBackend: decoderBackend,
+            usesDirectQ8Decoder: decoderBackend == .auto,
             crossKVFormat: crossKVFormat,
             maxBatchPacks: maxBatchPacks,
             decodeStepTotalMs: decodeStepTotalMs,
@@ -332,11 +337,19 @@ public final class MetalWhisperEngine: @unchecked Sendable {
     let encoderPacksPerPass: Int
     /// The available decoder path. The profile reports the path used for a particular input.
     public let decoderBackend: MetalWhisperDecoderBackend
+    /// True when .auto loaded a packed Q8_0 decoder. Wide inputs may still use MPS.
+    public var usesDirectQ8Decoder: Bool { model.q8Decoder != nil }
     public let crossKVFormat: MetalWhisperCrossKVFormat
     private let configuration: MetalWhisperConfiguration
     private let initMs: Double
     private var profile: MetalWhisperProfile?
     private var activeDecoderBackend: MetalWhisperDecoderBackend = .mps
+    private var expandedDecoder: [ObjectIdentifier: MTLBuffer] = [:]
+
+    private func denseWeights(_ matrix: DecoderMatrix) -> MTLBuffer {
+        matrix.isQ8 ? expandedDecoder[ObjectIdentifier(matrix.buffer)]! : matrix.buffer
+    }
+
     private let tensorDecoder: MetalWhisperDecoderTensorKernels?
 
     private let maxDecodeB: Int
@@ -461,10 +474,21 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         let supportsOptimizations = MetalWhisperKernels.supportsApple10Optimizations(device: device)
         let requestedDecoder = configuration.decoderBackend
         let useTensorDecoder = supportsOptimizations && requestedDecoder != .mps
-        let model = try MetalWhisperModel(
-            modelURL: modelURL, device: device, loadQ5Head: useTensorDecoder,
-            loadQ5Decoder: useTensorDecoder && requestedDecoder == .tensorQ5
+        let packedOnly = requestedDecoder == .auto && configuration.keepQ8DecoderPacked
+        typealias Selection = (
+            kernels: MetalWhisperKernels, encoder: MetalWhisperEncoderBackend, crossKV: MetalWhisperCrossKVFormat
         )
+        let ready = ParallelCollector<Selection>(count: 1)
+        let model = try MetalWhisperModel(
+            modelURL: modelURL, device: device, loadQ5Head: useTensorDecoder && !packedOnly,
+            loadQ5Decoder: useTensorDecoder && requestedDecoder == .tensorQ5,
+            loadQ8Decoder: useTensorDecoder && requestedDecoder == .auto
+        ) { hp, device in
+            ready.set(0, try Self.compileKernels(
+                device: device, hparams: hp, configuration: configuration,
+                supportsOptimizations: supportsOptimizations, parallelCrossMerge: true
+            ))
+        }
         self.model = model
         let hp = model.hparams
         let hasDecoderWeights = model.decQ5Head != nil
@@ -476,14 +500,17 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         } else {
             self.tensorDecoder = nil
         }
-        if tensorDecoder == nil {
+        if model.q8Decoder != nil {
+            self.decoderBackend = .auto
+        } else if tensorDecoder == nil {
             self.decoderBackend = .mps
         } else {
             self.decoderBackend = requestedDecoder == .auto ? .mpsTensorHead : requestedDecoder
         }
 
-        let selected = try Self.compileKernels(
-            device: device, hparams: hp, configuration: configuration, supportsOptimizations: supportsOptimizations
+        let selected = try ready.items[0] ?? Self.compileKernels(
+            device: device, hparams: hp, configuration: configuration,
+            supportsOptimizations: supportsOptimizations, parallelCrossMerge: model.isGGUF
         )
         self.encoderBackend = selected.encoder
         self.crossKVFormat = selected.crossKV
@@ -611,7 +638,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
 
     private static func compileKernels(
         device: MTLDevice, hparams: WhisperHParams, configuration: MetalWhisperConfiguration,
-        supportsOptimizations: Bool
+        supportsOptimizations: Bool, parallelCrossMerge: Bool
     ) throws -> (
         kernels: MetalWhisperKernels, encoder: MetalWhisperEncoderBackend, crossKV: MetalWhisperCrossKVFormat
     ) {
@@ -640,7 +667,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             if let optimized = try? MetalWhisperKernels(
                 device: device, enableTensorEncoder: usesTensorEncoder,
                 enableCooperativeAttention: usesCooperative, crossKVFormat: crossKV,
-                enableRegisterAttention: encoder != .mps
+                enableRegisterAttention: encoder != .mps, parallelCrossMerge: parallelCrossMerge
             ), (!usesTensorEncoder || optimized.tensorEncoder != nil),
                (!usesCooperative || optimized.encoderFlashAttentionCooperative != nil) {
                 return (optimized, encoder, crossKV)
@@ -679,9 +706,10 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         guard !samples.isEmpty else { throw MetalWhisperError.invalidAudioInput }
         let sampleRate = Double(AudioLoader.sampleRate)
         let duration = Double(samples.count) / sampleRate
-        let ranges = AudioLoader.chunkRanges(
-            sampleCount: samples.count, samplesPerWindow: model.melExtractor.samplesPerWindow
-        )
+        let window = model.melExtractor.samplesPerWindow
+        let ranges = model.isGGUF
+            ? try AudioLoader.pauseAwareRanges(samples, samplesPerWindow: window)
+            : AudioLoader.chunkRanges(sampleCount: samples.count, samplesPerWindow: window)
         let packs = ranges.map { range in
             MetalWhisperPackInput(durationSeconds: Double(range.count) / sampleRate, initialPrompt: options.initialPrompt) {
                 Array(samples[range])
@@ -689,7 +717,8 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         }
 
         let (results, report) = try decodePacks(
-            packs, durationSeconds: duration, options: options, start: start, audioLoadMs: audioLoadMs
+            packs, durationSeconds: duration, options: options, start: start, audioLoadMs: audioLoadMs,
+            continuous: true
         )
         let segments = zip(ranges, results).flatMap { range, result in
             let offset = Double(range.lowerBound) / sampleRate
@@ -727,9 +756,14 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         ).0
     }
 
+    private var cachedDictionary: WhisperDictionary?
+    private var dictionaryFilter: MTLComputePipelineState?
+    private var logAllowedMass: MTLBuffer?
+
     private func decodePacks(
         _ packs: [MetalWhisperPackInput], durationSeconds: Double,
-        options: MetalWhisperDecodeOptions, start: Double, audioLoadMs: Double
+        options: MetalWhisperDecodeOptions, start: Double, audioLoadMs: Double,
+        continuous: Bool = false
     ) throws -> ([MetalWhisperDecodeResult], MetalWhisperProfileReport?) {
         guard packs.allSatisfy({ (0...30).contains($0.durationSeconds) }) else {
             throw MetalWhisperError.invalidAudioInput
@@ -743,11 +777,45 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         defer { serialLock.unlock() }
         try Task.checkCancellation()
 
-        activeDecoderBackend = configuration.decoderBackend == .auto && durationSeconds > 120 ? .mps : decoderBackend
+        activeDecoderBackend = decoderBackend
+        if configuration.decoderBackend == .auto {
+            if let q8 = model.q8Decoder {
+                // Cold 32-layer sweeps favor Q8 through ten rows. Count live
+                // beams, not prompt tokens, when deciding to pay for expansion.
+                let width = min(maxBatchPacks, packs.count) * min(maxBeamsPerPack, max(1, options.beamSize))
+                if width > 10 && !configuration.keepQ8DecoderPacked {
+                    let matrices = model.decBlocks.flatMap {
+                        [$0.selfQKV, $0.selfOut, $0.crossQ, $0.crossOut, $0.fc1, $0.fc2]
+                    } + [model.decTokenEmb]
+                    expandedDecoder = try q8.expandWeights(matrices, queue: commandQueue)
+                    activeDecoderBackend = .mps
+                }
+            } else if durationSeconds > 120 {
+                activeDecoderBackend = .mps
+            }
+        }
+        defer { expandedDecoder.removeAll() }
         profile = configuration.enableProfiling ? MetalWhisperProfile() : nil
         defer { profile = nil }
 
-        let results = try transcribeContinuousBatch(packs: packs, options: options)
+        var dictionary: WhisperDictionary?
+        if let source = options.dictionary, !source.entries.isEmpty {
+            if cachedDictionary?.source != source {
+                cachedDictionary = try WhisperDictionary(
+                    source, tokenizer: model.tokenizer, limit: Self.promptTokenLimit(context: model.hparams.nTextCtx)
+                )
+            }
+            dictionary = cachedDictionary
+            if dictionaryFilter == nil { dictionaryFilter = try kernels.makeDictionaryFilter() }
+            guard let mass = device.makeBuffer(length: maxDecodeB * 4, options: .storageModeShared) else {
+                throw MetalWhisperError.bufferAllocationFailed("dictionaryLogAllowedMass")
+            }
+            logAllowedMass = mass
+        }
+        defer { logAllowedMass = nil }
+        let results = try transcribeContinuousBatch(
+            packs: packs, options: options, dictionary: dictionary, continuous: continuous
+        )
         let report = profile?.report(
             initMs: initMs, audioLoadMs: audioLoadMs,
             totalMs: (ProcessInfo.processInfo.systemUptime - start) * 1_000,
@@ -904,7 +972,8 @@ public final class MetalWhisperEngine: @unchecked Sendable {
     }
 
     private func transcribeContinuousBatch(
-        packs: [MetalWhisperPackInput], options: MetalWhisperDecodeOptions
+        packs: [MetalWhisperPackInput], options: MetalWhisperDecodeOptions,
+        dictionary: WhisperDictionary?, continuous: Bool
     ) throws -> [MetalWhisperDecodeResult] {
         preparedDecoderStep = nil
         defer { preparedDecoderStep = nil }
@@ -916,9 +985,11 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         let requiredSelfSlots = crossCount * Self.selfSlotsPerPack(
             context: hp.nTextCtx, beams: beamSize, decodeTokens: maxSteps
         )
-        // Reserve prompt space and the first 48 generated positions per beam.
+        // In wide GGUF batches allow a longer initial run before copying
+        // the full live KV history into a larger allocation.
+        let initialSteps = model.isGGUF && crossCount > 2 ? 72 : 49
         let initialSelfSlots = min(requiredSelfSlots, crossCount * Self.selfSlotsPerPack(
-            context: hp.nTextCtx, beams: beamSize, decodeTokens: min(maxSteps, 49)
+            context: hp.nTextCtx, beams: beamSize, decodeTokens: min(maxSteps, initialSteps)
         ))
         let bytesPerToken = hp.nTextLayer * hp.nTextState * MemoryLayout<Float16>.stride
         try reserveCrossKV(slots: crossCount)
@@ -937,7 +1008,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         let defaultLanguage = explicitLanguage ?? specials.sot + 1
         let promptLimit = Self.promptTokenLimit(context: hp.nTextCtx)
 
-        let prefetcher = MetalWhisperMelPrefetcher(extractor: model.melExtractor)
+        let prefetcher = MetalWhisperMelPrefetcher(extractor: model.melExtractor, detectSilence: dictionary != nil)
         let melStride = model.melExtractor.frameCount * hp.nMels
         let prefetchDepth = min(18, crossCount + 2)
         prefetcher.schedule(packs: packs, upTo: prefetchDepth)
@@ -956,10 +1027,12 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 let count = min(encoderPacksPerPass, packs.count - nextInput, slots.freeCrossCount)
                 let melStart = CFAbsoluteTimeGetCurrent()
                 var crossSlots: [Int] = []
+                var silentSlots: Set<Int> = []
                 for local in 0..<count {
                     let crossSlot = slots.takeCrossSlot()!
                     crossSlots.append(crossSlot)
-                    let mel = prefetcher.take(index: nextInput + local)
+                    let (mel, silent) = prefetcher.take(index: nextInput + local)
+                    if silent { silentSlots.insert(crossSlot) }
                     let byteOffset = local * melStride * MemoryLayout<Float>.stride
                     mel.withUnsafeBytes { bytes in
                         melInBuf.contents().advanced(by: byteOffset)
@@ -978,8 +1051,33 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 let encodeMs = elapsedEncodeMs / Double(count)
 
                 for crossSlot in crossSlots {
+                    if silentSlots.contains(crossSlot) {
+                        // A dictionary prefix can drive confident list completion even on
+                        // digital silence. Do not prefill, sample or retry such a window.
+                        results[nextInput] = MetalWhisperDecodeResult(
+                            text: "", detectedLanguage: hp.isMultilingual ? options.languageCode : "en",
+                            noSpeechProb: 1, avgLogProb: 0, compressionRatio: 0,
+                            temperatureUsed: temperatures[0], segments: [], melMs: melMs, encodeMs: encodeMs, decodeMs: 0
+                        )
+                        slots.release(crossSlot: crossSlot)
+                        nextInput += 1
+                        continue
+                    }
                     let input = packs[nextInput]
-                    let tokens = model.tokenizer.encodePrompt(input.initialPrompt, maxTokens: 512)
+                    var tokens = model.tokenizer.encodePrompt(input.initialPrompt, maxTokens: 512)
+                    if let dictionary {
+                        // Only the immediately preceding, already finalized source window
+                        // can contribute context. Caller-supplied batches are independent.
+                        if continuous, nextInput > 0, dictionary.source.maxPromptTokens > 0,
+                           let previous = results[nextInput - 1],
+                           previous.noSpeechProb <= options.noSpeechThreshold,
+                           previous.avgLogProb >= options.logprobThreshold,
+                           previous.compressionRatio <= options.compressionRatioThreshold,
+                           previous.temperatureUsed <= 0.5 {
+                            tokens += model.tokenizer.encodePrompt(previous.text, maxTokens: 512)
+                        }
+                        tokens = dictionary.prefix(context: tokens, limit: promptLimit)
+                    }
                     awaitingPrefill.append(PackDecodeState(
                         inputIndex: nextInput,
                         crossSlot: crossSlot,
@@ -988,6 +1086,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                         encodeMs: encodeMs,
                         emptySpeechRecoveryThreshold: input.emptySpeechRecoveryThreshold,
                         promptTokens: Array(tokens.suffix(promptLimit)),
+                        dictionary: dictionary,
                         languageID: defaultLanguage,
                         temperatures: temperatures
                     ))
@@ -1035,9 +1134,42 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                     beam: best,
                     durationSeconds: pack.durationSeconds,
                     noSpeechProb: pack.noSpeechProb,
-                    temperatureUsed: pack.temperature
+                    temperatureUsed: pack.temperature, useRawConfidence: dictionary != nil
                 )
 
+                if let dictionary, !pack.promptTokens.isEmpty, pack.prompted == nil {
+                    let count = best.genTokens.count { $0 < specials.eot }
+                    if dictionary.needsPromptCheck(outcome.text, textTokens: count, duration: pack.durationSeconds) {
+                        // Verify once against the same audio without dictionary history.
+                        // Preserve the caller's prompt, acoustic bias and cross-attention KV.
+                        pack.prompted = (outcome, pack.languageID, count)
+                        let initial = packs[pack.inputIndex].initialPrompt
+                        pack.promptTokens = Array(model.tokenizer.encodePrompt(initial, maxTokens: 512).suffix(promptLimit))
+                        pack.languageID = defaultLanguage
+                        pack.temperatureIndex = 0
+                        slots.resetSelfSlots(crossSlot: pack.crossSlot)
+                        awaitingPrefill.append(pack)
+                        continue
+                    }
+                }
+                if let prompted = pack.prompted, prompted.outcome.noSpeechProb <= options.noSpeechThreshold,
+                   prompted.outcome.avgLogProb >= options.logprobThreshold,
+                   prompted.outcome.compressionRatio <= options.compressionRatioThreshold,
+                   let dictionary, dictionary.preferPrompted(
+                       prompted.outcome.text, tokens: prompted.tokenCount, over: outcome.text,
+                       retryTokens: best.genTokens.count(where: { $0 < specials.eot })
+                   ) {
+                    outcome = prompted.outcome
+                    pack.languageID = prompted.languageID
+                }
+
+                if let dictionary, (outcome.noSpeechProb > options.noSpeechThreshold
+                    || outcome.avgLogProb < options.logprobThreshold), dictionary.isEcho(outcome.text) {
+                    outcome = PackDecodeOutcome(
+                        text: "", noSpeechProb: outcome.noSpeechProb, avgLogProb: outcome.avgLogProb,
+                        compressionRatio: 0, temperatureUsed: outcome.temperatureUsed, segments: []
+                    )
+                }
                 let recoveryThreshold = pack.originalOutcome == nil ? nil : pack.emptySpeechRecoveryThreshold
                 let noSpeechThreshold = recoveryThreshold ?? options.noSpeechThreshold
                 let isSilent = outcome.noSpeechProb > noSpeechThreshold
@@ -1080,8 +1212,25 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             }
         }
 
-        precondition(slots.freeSelfCount == requiredSelfSlots && slots.freeCrossCount == crossCount)
-        return results.map { $0! }
+        guard slots.freeSelfCount == requiredSelfSlots, slots.freeCrossCount == crossCount else {
+            throw MetalWhisperError.bufferAllocationFailed("KV slot accounting mismatch")
+        }
+        let ordered = results.map { $0! }
+        guard let dictionary, dictionary.source.enablePostReplacement else { return ordered }
+        return ordered.indices.map { i in
+            let result = ordered[i]
+            let segments = dictionary.replacements.apply(
+                result.segments,
+                before: continuous && i > 0 ? ordered[i - 1].text.last : nil,
+                after: continuous && i + 1 < ordered.count ? ordered[i + 1].text.first : nil
+            )
+            return MetalWhisperDecodeResult(
+                text: segments.map(\.text).joined(), detectedLanguage: result.detectedLanguage,
+                noSpeechProb: result.noSpeechProb, avgLogProb: result.avgLogProb,
+                compressionRatio: result.compressionRatio, temperatureUsed: result.temperatureUsed,
+                segments: segments, melMs: result.melMs, encodeMs: result.encodeMs, decodeMs: result.decodeMs
+            )
+        }
     }
 
     // MARK: - Encoder + Cross-KV Precomputation
@@ -1595,22 +1744,27 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         }
 
         func gemm(
-            _ columns: Int, inner: Int, input: MTLBuffer, weights: MTLBuffer, q5: MetalWhisperQ5Weights?,
+            _ columns: Int, inner: Int, input: MTLBuffer, weights: DecoderMatrix, q5: MetalWhisperQ5Weights?,
             output: MTLBuffer, epilogue: MetalWhisperDecoderEpilogue = .projection, bias: MTLBuffer? = nil
         ) {
-            if let encoder = sharedEncoder, let tensorDecoder {
+            if let encoder = sharedEncoder, let q8 = model.q8Decoder {
+                q8.dispatch(
+                    encoder, rows: B, columns: columns, inner: inner,
+                    input: input, weights: weights.buffer, output: output, logits: false
+                )
+            } else if let encoder = sharedEncoder, let tensorDecoder {
                 tensorDecoder.dispatch(
                     encoder, rows: B, columns: columns, inner: inner,
-                    input: input, f16: weights, q5: q5, output: output,
+                    input: input, f16: weights.buffer, q5: q5, output: output,
                     epilogue: epilogue, bias: bias, hidden: decHiddenBuf
                 )
             } else {
-                encodeMPSGemm(cb: cb, M: B, N: columns, K: inner, aBuf: input, bBuf: weights, cBuf: output)
+                encodeMPSGemm(cb: cb, M: B, N: columns, K: inner, aBuf: input, bBuf: denseWeights(weights), cBuf: output)
             }
         }
 
         func residualProjectionAndLayerNorm(
-            inner: Int, input: MTLBuffer, weights: MTLBuffer, q5: MetalWhisperQ5Weights?,
+            inner: Int, input: MTLBuffer, weights: DecoderMatrix, q5: MetalWhisperQ5Weights?,
             projectionBias: MTLBuffer, lnWeights: MTLBuffer, lnBias: MTLBuffer
         ) {
             let moments = sharedEncoder == nil ? nil : decResidualMoments
@@ -1648,10 +1802,13 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         do {
             let enc = beginPass()
             var embP = EmbedParams(B: UInt32(B), D: UInt32(D))
-            enc.setComputePipelineState(kernels.decoderEmbedLookupF16)
+            enc.setComputePipelineState(model.q8Decoder?.embedding ?? kernels.decoderEmbedLookupF16)
+            if model.q8Decoder != nil {
+                enc.setBuffer(model.decTokenEmb.buffer, offset: hp.nVocab * D, index: 6)
+            }
             enc.setBuffer(decTokenIDsBuf, offset: 0, index: 0)
             enc.setBuffer(decPositionsBuf, offset: 0, index: 1)
-            enc.setBuffer(model.decTokenEmb_F16, offset: 0, index: 2)
+            enc.setBuffer(model.decTokenEmb.buffer, offset: 0, index: 2)
             enc.setBuffer(model.decPosEmb_F32, offset: 0, index: 3)
             enc.setBuffer(decHiddenBuf, offset: 0, index: 4)
             enc.setBytes(&embP, length: MemoryLayout<EmbedParams>.stride, index: 5)
@@ -1678,7 +1835,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             let q5 = useQ5Layers ? model.decQ5Blocks[layer] : nil
 
             // Self QKV: [B, D] * [3D, D]^T
-            gemm(3 * D, inner: D, input: decNormBuf, weights: blk.selfQKV_F16, q5: q5?.selfQKV, output: decQKVBuf)
+            gemm(3 * D, inner: D, input: decNormBuf, weights: blk.selfQKV, q5: q5?.selfQKV, output: decQKVBuf)
 
             // Self-Attention with fused QKV bias (Prefill or Zero-Copy Beam-Tree)
             do {
@@ -1726,11 +1883,11 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             }
 
             residualProjectionAndLayerNorm(
-                inner: D, input: decAttnOutBuf, weights: blk.selfOut_F16, q5: q5?.selfOut,
+                inner: D, input: decAttnOutBuf, weights: blk.selfOut, q5: q5?.selfOut,
                 projectionBias: blk.selfOut_B, lnWeights: blk.crossLnW, lnBias: blk.crossLnB
             )
 
-            gemm(D, inner: D, input: decNormBuf, weights: blk.crossQ_F16, q5: q5?.crossQ, output: decCrossQBuf)
+            gemm(D, inner: D, input: decNormBuf, weights: blk.crossQ, q5: q5?.crossQ, output: decCrossQBuf)
 
             // Pack-Fused 5-Beam Cross-Attention with fused Q bias (5x less Cross-KV DRAM traffic!)
             do {
@@ -1743,16 +1900,16 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             }
 
             residualProjectionAndLayerNorm(
-                inner: D, input: decAttnOutBuf, weights: blk.crossOut_F16, q5: q5?.crossOut,
+                inner: D, input: decAttnOutBuf, weights: blk.crossOut, q5: q5?.crossOut,
                 projectionBias: blk.crossOut_B, lnWeights: blk.mlpLnW, lnBias: blk.mlpLnB
             )
 
             // The Metal 4 FC1 applies bias and erf-GELU in its epilogue.
             gemm(
-                4 * D, inner: D, input: decNormBuf, weights: blk.fc1_F16, q5: q5?.fc1,
+                4 * D, inner: D, input: decNormBuf, weights: blk.fc1, q5: q5?.fc1,
                 output: decMLPBuf, epilogue: .gelu, bias: blk.fc1_B
             )
-            if sharedEncoder == nil {
+            if sharedEncoder == nil || model.q8Decoder != nil {
                 let enc = beginPass()
                 var mlpBP = BiasGeluParams(rows: UInt32(B), D: UInt32(4 * D))
                 enc.setComputePipelineState(kernels.addBiasGeluF16)
@@ -1770,7 +1927,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             let nextLnW = (layer + 1 < hp.nTextLayer) ? model.decBlocks[layer + 1].selfLnW : model.decLnW
             let nextLnB = (layer + 1 < hp.nTextLayer) ? model.decBlocks[layer + 1].selfLnB : model.decLnB
             residualProjectionAndLayerNorm(
-                inner: 4 * D, input: decMLPBuf, weights: blk.fc2_F16, q5: q5?.fc2,
+                inner: 4 * D, input: decMLPBuf, weights: blk.fc2, q5: q5?.fc2,
                 projectionBias: blk.fc2_B, lnWeights: nextLnW, lnBias: nextLnB
             )
         }
@@ -1805,7 +1962,13 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             byteCount: crossGroups.count * MemoryLayout<PackCrossGroup>.stride
         )
 
-        encodeDecoderBody(cb: cb, B: B, numCrossGroups: crossGroups.count, isPrefill: true)
+        let direct = model.q8Decoder != nil && (expandedDecoder.isEmpty || B <= 10)
+        let encoder = direct ? cb.makeComputeCommandEncoder() : nil
+        guard !direct || encoder != nil else { throw MetalWhisperError.metalUnavailable }
+        encodeDecoderBody(
+            cb: cb, B: B, numCrossGroups: crossGroups.count, isPrefill: true, sharedEncoder: encoder
+        )
+        encoder?.endEncoding()
 
         if !logitRowIndices.isEmpty {
             let rowBytes = D * 2
@@ -1819,11 +1982,20 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             }
             blit.endEncoding()
 
-            encodeMPSGemm(
-                cb: cb, M: logitRowIndices.count, N: hp.nVocab, K: D,
-                aBuf: decLogitsInBuf, bBuf: model.decTokenEmb_F16, cBuf: decLogitsF32Buf,
-                outF32: true
-            )
+            if let q8 = model.q8Decoder, expandedDecoder.isEmpty || logitRowIndices.count <= 10 {
+                guard let head = cb.makeComputeCommandEncoder() else { throw MetalWhisperError.metalUnavailable }
+                q8.dispatch(
+                    head, rows: logitRowIndices.count, columns: hp.nVocab, inner: D,
+                    input: decLogitsInBuf, weights: model.decTokenEmb.buffer, output: decLogitsF32Buf, logits: true
+                )
+                head.endEncoding()
+            } else {
+                encodeMPSGemm(
+                    cb: cb, M: logitRowIndices.count, N: hp.nVocab, K: D,
+                    aBuf: decLogitsInBuf, bBuf: denseWeights(model.decTokenEmb), cBuf: decLogitsF32Buf,
+                    outF32: true
+                )
+            }
         }
 
         cb.commit()
@@ -1839,7 +2011,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         guard B > 0 else { return }
         let timing = runGPUFilterTopK ? profile : nil
         let start = timing == nil ? 0 : CFAbsoluteTimeGetCurrent()
-        let decoderBackend = activeDecoderBackend
+        let decoderBackend = model.q8Decoder != nil && B <= 10 ? .auto : activeDecoderBackend
         let canPrepare = prepareDecoderAhead && !decoderBackend.hasTensorLayers && runGPUFilterTopK
         let prepared = preparedDecoderStep
         preparedDecoderStep = nil
@@ -1886,7 +2058,8 @@ public final class MetalWhisperEngine: @unchecked Sendable {
     private func encodeDecoderStep(
         cb: MTLCommandBuffer, B: Int, numCrossGroups: Int, backend: MetalWhisperDecoderBackend, runGPUFilterTopK: Bool
     ) throws {
-        if !backend.hasTensorLayers {
+        let directQ8 = backend == .auto && usesDirectQ8Decoder
+        if !backend.hasTensorLayers && !directQ8 {
             encodeDecoderBody(cb: cb, B: B, numCrossGroups: numCrossGroups, isPrefill: false)
             let useTensorHead = backend == .mpsTensorHead && B <= 48
             if !useTensorHead {
@@ -1920,16 +2093,21 @@ public final class MetalWhisperEngine: @unchecked Sendable {
 
     private func encodeDecoderLMHead(cb: MTLCommandBuffer, B: Int, encoder: MTLComputeCommandEncoder? = nil) {
         let hp = model.hparams
-        if let encoder, let tensorDecoder, let weights = model.decQ5Head {
+        if let encoder, let q8 = model.q8Decoder {
+            q8.dispatch(
+                encoder, rows: B, columns: hp.nVocab, inner: hp.nTextState,
+                input: decNormBuf, weights: model.decTokenEmb.buffer, output: decLogitsF32Buf, logits: true
+            )
+        } else if let encoder, let tensorDecoder, let weights = model.decQ5Head {
             tensorDecoder.dispatch(
                 encoder, rows: B, columns: hp.nVocab, inner: hp.nTextState,
-                input: decNormBuf, f16: model.decTokenEmb_F16, q5: weights,
+                input: decNormBuf, f16: model.decTokenEmb.buffer, q5: weights,
                 output: decLogitsF32Buf, epilogue: .logits
             )
         } else {
             encodeMPSGemm(
                 cb: cb, M: B, N: hp.nVocab, K: hp.nTextState,
-                aBuf: decNormBuf, bBuf: model.decTokenEmb_F16, cBuf: decLogitsF32Buf, outF32: true
+                aBuf: decNormBuf, bBuf: denseWeights(model.decTokenEmb), cBuf: decLogitsF32Buf, outF32: true
             )
         }
     }
@@ -1956,7 +2134,12 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             tsBegin: UInt32(sp.timestampBegin),
             topK: 8
         )
-        enc.setComputePipelineState(kernels.whisperLogitsFilterTopKF32)
+        if let logAllowedMass, let dictionaryFilter {
+            enc.setComputePipelineState(dictionaryFilter)
+            enc.setBuffer(logAllowedMass, offset: 0, index: 7)
+        } else {
+            enc.setComputePipelineState(kernels.whisperLogitsFilterTopKF32)
+        }
         enc.setBuffer(decLogitsF32Buf, offset: rowByteOffset, index: 0)
         enc.setBuffer(tokenMaskBuf, offset: 0, index: 1)
         enc.setBuffer(logitsRulesBuf, offset: 0, index: 2)
@@ -1979,6 +2162,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         var kvSlots: [UInt32]
         var sumLogProb: Float
         var finished: Bool
+        var dictionaryNode = 0
 
         var score: Float {
             sumLogProb / Float(max(1, genTokens.count))
@@ -1993,6 +2177,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         let encodeMs: Double
         let emptySpeechRecoveryThreshold: Double?
         var promptTokens: [Int]
+        let dictionary: WhisperDictionary?
         var languageID: Int
         var temperatures: [Float]
         var temperatureIndex = 0
@@ -2003,6 +2188,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         var completed: [BeamHyp] = []
         var stepsSinceFirstTopEOT = 0
         var rng = SplitMix64(seed: 0)
+        var prompted: (outcome: PackDecodeOutcome, languageID: Int, tokenCount: Int)?
         var originalOutcome: (outcome: PackDecodeOutcome, languageID: Int)?
 
         var temperature: Float { temperatures[temperatureIndex] }
@@ -2182,6 +2368,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             let rawTs = Int(bestRawTs[i])
             let logProbs = logits.advanced(by: (step0RowOffset + i) * nVocab)
 
+            // Step zero permits only timestamps, so there are no dictionary candidates.
             for k in 0..<beamSize {
                 let token: Int
                 let logProb: Float
@@ -2195,8 +2382,9 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                     )
                 }
                 state.beams.append(BeamHyp(
-                    genTokens: [token], genLogProbs: [logProb], genRawTs: [rawTs],
-                    kvSlots: packSlots[i], sumLogProb: logProb, finished: token == specials.eot
+                    genTokens: [token], genLogProbs: [state.dictionary == nil ? logProb : logProbs[token]],
+                    genRawTs: [rawTs], kvSlots: packSlots[i], sumLogProb: logProb, finished: token == specials.eot,
+                    dictionaryNode: state.dictionary?.advance(0, token: token) ?? 0
                 ))
             }
             if state.beams.isEmpty {
@@ -2278,9 +2466,21 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         for (i, rows) in rowsByState.enumerated() where !rows.isEmpty {
             states[i].steps += 1
             if states[i].isBeamSearch {
+                if let dictionary = states[i].dictionary, let logAllowedMass,
+                   states[i].noSpeechProb <= options.noSpeechThreshold {
+                    let mass = logAllowedMass.contents().assumingMemoryBound(to: Float.self)
+                    for row in rows {
+                        let beam = states[i].beams[beamIndices[row]]
+                        dictionary.rerank(
+                            node: beam.dictionaryNode, history: beam.genTokens,
+                            row: logits.advanced(by: row * hp.nVocab), logAllowedMass: mass[row],
+                            tokens: topTokens.advanced(by: row * 8), scores: topLogProbs.advanced(by: row * 8)
+                        )
+                    }
+                }
                 updateBeamSearch(
                     &states[i], rows: rows, beamIndices: beamIndices, beamSize: beamSize, eot: specials.eot,
-                    topTokens: topTokens, topLogProbs: topLogProbs, bestRawTs: bestRawTs
+                    topTokens: topTokens, topLogProbs: topLogProbs, bestRawTs: bestRawTs, logits: logits
                 )
             } else {
                 let temperature = states[i].temperature
@@ -2311,7 +2511,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         eot: Int,
         topTokens: UnsafePointer<UInt32>,
         topLogProbs: UnsafePointer<Float>,
-        bestRawTs: UnsafePointer<UInt32>
+        bestRawTs: UnsafePointer<UInt32>, logits: UnsafePointer<Float>
     ) {
         struct Candidate {
             let parent: Int
@@ -2327,8 +2527,10 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             for k in 0..<min(8, beamSize + 2) {
                 let logProb = topLogProbs[row * 8 + k]
                 if !logProb.isFinite { break }
+                let token = Int(topTokens[row * 8 + k])
+                let raw = state.dictionary == nil ? logProb : logits[row * model.hparams.nVocab + token]
                 candidates.append(Candidate(
-                    parent: parent, token: Int(topTokens[row * 8 + k]), logProb: logProb,
+                    parent: parent, token: token, logProb: raw,
                     rawTs: Int(bestRawTs[row]), score: state.beams[parent].sumLogProb + logProb
                 ))
             }
@@ -2340,6 +2542,9 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         next.reserveCapacity(beamSize)
         for (rank, candidate) in candidates.enumerated() {
             var child = state.beams[candidate.parent]
+            if let dictionary = state.dictionary {
+                child.dictionaryNode = dictionary.advance(child.dictionaryNode, token: candidate.token)
+            }
             child.genTokens.append(candidate.token)
             child.genLogProbs.append(candidate.logProb)
             child.genRawTs.append(candidate.rawTs)
@@ -2445,7 +2650,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         beam: BeamHyp,
         durationSeconds: Double,
         noSpeechProb: Double,
-        temperatureUsed: Float
+        temperatureUsed: Float, useRawConfidence: Bool
     ) -> PackDecodeOutcome {
         let specials = model.tokenizer.specials
         let tsBegin = specials.timestampBegin
@@ -2628,7 +2833,8 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         }
 
         let fullText = segments.map(\.text).joined()
-        let avgLP = Double(beam.sumLogProb) / Double(max(1, beam.genTokens.count))
+        let total = useRawConfidence ? beam.genLogProbs.reduce(0, +) : beam.sumLogProb
+        let avgLP = Double(total) / Double(max(1, beam.genTokens.count))
         let compRatio = Self.zlibCompressionRatio(fullText)
 
         return PackDecodeOutcome(

@@ -79,7 +79,7 @@ final class NumericalKernelTests: XCTestCase {
     }
 
     func testKVSlotsRecycleAcross89PacksAndRetries() throws {
-        let crossCount = 8
+        let crossCount = 24
         let selfCount = crossCount * 1319
         var pool = MetalWhisperKVSlotPool(crossCount: crossCount, selfCount: selfCount)
         var live: [Int: Set<UInt32>] = [:]

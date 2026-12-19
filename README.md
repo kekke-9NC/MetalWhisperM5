@@ -6,12 +6,13 @@
 
 **Fastest in our Apple M5 Pro benchmark for Whisper large-v3 Q5_0.** MetalWhisperM5 transcribed 10 minutes and 38 seconds of English audio in **6.409 seconds (99.531× real time)** at beam size 5. With the same audio, model, and beam size, `whisper-cli` took 50.925 seconds and the first `whisper-server` request after model loading took 51.030 seconds. [Benchmark results and reproduction steps](Benchmarks/README.md)
 
-MetalWhisperM5 runs Whisper speech recognition locally on Apple Silicon. It is a Swift library and a command-line tool that read GGML models directly and use the Metal, Metal Performance Shaders (MPS), Accelerate, and AVFoundation frameworks. The Swift package has zero third-party dependencies. Pass an audio file or 16 kHz mono PCM to get text and timestamped segments and tokens.
+MetalWhisperM5 runs Whisper speech recognition locally on Apple Silicon. It is a Swift library and a command-line tool that read Whisper GGML and GGUF models directly and use the Metal, Metal Performance Shaders (MPS), Accelerate, and AVFoundation frameworks. The Swift package has zero third-party dependencies. Pass an audio file or 16 kHz mono PCM to get text and timestamped segments and tokens.
 
 ## Requirements
 
 - Apple Silicon Mac with macOS 14 or later and a Metal GPU. Building requires Xcode 16 or later or the matching Command Line Tools.
 - A compatible Whisper GGML `.bin` model. The loader supports F32, F16, Q5_0, and Q8_0 tensors. The release configuration uses `ggml-large-v3-q5_0.bin`, supplied separately. [Download from the whisper.cpp model repository](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3-q5_0.bin).
+- For GGUF v3, use [whisper-large-v3-Q8_0.gguf](https://huggingface.co/handy-computer/whisper-large-v3-gguf/blob/main/whisper-large-v3-Q8_0.gguf). Pass it to the same `--model` option. The loader detects the format from the file header.
 - Metal 4 optimizations require a build with Xcode 26 or later, macOS 26 or later at runtime, an Apple10-capable GPU such as the M5 family, compatible model dimensions, and successful shader compilation. The portable path uses MPS, F16 Cross-KV, and Metal 3.1 on macOS 14 or Metal 3.2 from macOS 15 onward. Physical M1–M4 and macOS 14–15 configurations remain experimental pending hardware verification.
 
 ## Quick start
@@ -39,6 +40,7 @@ swift run -c release metal-whisper \
 | `--audio <path>` | Pass the source audio file. |
 | `--language <code>` | Use auto detection by default or specify a code such as `en` or `ja`. |
 | `--prompt <text>` | Supply an initial prompt for decoding. |
+| `--dictionary <path>` | Supply terms and aliases in JSON or plain UTF-8 text. |
 | `--beam-size <1...5>` | Set beam width. The default is 5. |
 | `--backend auto\|cooperative\|mps` | Select the encoder backend. `mps` also selects the MPS decoder. The default is `auto`. |
 | `--cross-kv auto\|q8\|f16` | Select Cross-KV storage. The default is `auto`. |
@@ -47,6 +49,22 @@ swift run -c release metal-whisper \
 | `--output <path>` | Write the transcript to a file. The default is standard output. |
 | `--profile` | Emit a `MetalWhisper profile {JSON}` line to standard error with phase timings and the selected backends. |
 | `--help`, `--version` | Show usage or version. |
+
+## Terms and aliases
+
+Save this example as `terms.json` and add `--dictionary terms.json` to the CLI command. In Swift, load it with `let terms = try MetalWhisperDictionary.load(from: url)` and pass `MetalWhisperDecodeOptions(dictionary: terms)`.
+
+```json
+{
+  "maxPromptTokens": 0,
+  "entries": [
+    {"term": "MetalWhisperM5", "aliases": ["Metal Whisper M5"]},
+    {"term": "GGUF", "boost": 1.2}
+  ]
+}
+```
+
+Plain UTF-8 files accept one term per line or a mapping such as `Metal Whisper M5 => MetalWhisperM5`. Files are limited to 4 MiB. This example disables dictionary prompting while keeping token selection and alias replacement active. Prompting with a list of terms can cause omissions on short clips. Aliases trigger text replacement after decoding, so avoid aliases that also occur in ordinary speech. Set `enablePostReplacement` to `false` to disable replacement. Dictionaries are off by default.
 
 ## Use from Swift
 
@@ -79,7 +97,7 @@ for segment in transcript.segments {
 ```
 
 - Reuse the engine to keep model buffers and compiled pipelines loaded. Inspect the model dimensions through `engine.modelParameters`.
-- Use `transcribe(samples16kHz:options:)` for mono Float32 PCM. Both high-level methods split audio into consecutive model windows, normally 30 seconds, and return segment and token timestamps in seconds relative to the original audio.
+- Use `transcribe(samples16kHz:options:)` for mono Float32 PCM. Both high-level methods split audio into consecutive model windows, up to 30 seconds long. Long GGUF inputs use low-energy cuts near window boundaries. Both methods return segment and token timestamps in seconds relative to the original audio.
 - Use `transcribeBatch(packs:options:)` for caller-defined windows, such as speech regions from a voice activity detector. Each `MetalWhisperPackInput` supplies its own prompt and a sample array or deferred provider. Results follow input order and timestamps are relative to each pack.
 - `MetalWhisperConfiguration` selects encoder and decoder backends, Cross-KV storage, the in-flight limit, decode-ahead preparation, and profiling. `MetalWhisperDecodeOptions` controls language, prompt, beam search, and temperature retries. `MetalWhisperProfileReport` gives phase timings and the path used for that transcription.
 
@@ -89,11 +107,26 @@ for segment in transcript.segments {
 - **Packed Q8 Cross-KV.** Unrotated keys and values use per-frame, per-head scales. Beams for the same audio share the Cross-KV cache.
 - **Continuous batching.** As windows finish, recycled KV slots admit new windows and keep decoder rows active.
 - **Decode-ahead MPS.** The CPU prepares the next command buffer while the GPU runs the current decode step. The engine reuses it when the next batch shape matches.
-- **Native GGML loading.** The model loader reads weights from the local file into Metal buffers. Accelerate computes Whisper log-mel features.
+- **Native GGML and GGUF loading.** The model loader reads weights from the local file into Metal buffers. Accelerate computes Whisper log-mel features.
 
 [Architecture and precision details](Docs/ARCHITECTURE.md).
 
 ## Benchmarks
+
+### Whisper large-v3 Q8_0 GGUF
+
+On an M5 Pro with macOS 27.0.1, each English transcription started in a fresh process after GPU utilization reached 0%. Wall times include model loading. Each time is the median of three runs. MetalWhisperM5 defaults to beam 5 and `transcribe.cpp` starts with greedy decoding. Lower word error rate (WER) is better.
+
+| Sample | MetalWhisperM5 (s) | transcribe.cpp (s) | Speedup | MetalWhisperM5 WER | transcribe.cpp WER |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JFK (11 s) | 0.527 | 0.593 | 1.13× | 0% | 0% |
+| LibriVox (25 s) | 1.103 | 1.115 | 1.01× | 5.75% | 5.75% |
+| LibriVox (638 s) | 6.671 | 25.231 | 3.78× | 1.95% | 2.05% |
+| LibriVox (30 min) | 17.889 | 67.574 | 3.78× | 2.06% | 2.23% |
+
+The 25-second clip differed by just 12 ms. Both longer runs took under 18 seconds. [Reproduction steps, scoring and memory measurements](Docs/ARCHITECTURE.md#reproducing-the-gguf-measurements).
+
+### GGML Q5_0 and whisper.cpp
 
 The benchmark compares the same model, English audio, and Beam 5 across the Swift CLI and the available whisper.cpp executables. The timed CLI runs include process startup and model loading. The server row times the first HTTP request after the model has loaded. RT× is audio duration divided by wall time. GPU utilization and memory are system-wide ioreg samples. RSS is measured per process. [Measurement details and reproduction commands](Benchmarks/README.md).
 
