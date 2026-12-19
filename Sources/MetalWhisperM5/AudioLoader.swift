@@ -159,8 +159,22 @@ enum AudioLoader {
         } catch let error as NSError where error.domain == NSOSStatusErrorDomain
             && error.code == Int(kAudioFileEndOfFileError) {
             // Some decoders return an EOF status instead of a zero-length buffer.
+        } catch let error as NSError where isGenericEOF(
+            error, frameLength: buffer.frameLength, position: file.framePosition, length: file.length
+        ) {
+            return false
         }
         return buffer.frameLength > 0
+    }
+
+    // Some AVAudioFile reads surface a generic Foundation error at EOF.
+    // Only consult the reported length after a failed read, since it can be underestimated.
+    static func isGenericEOF(
+        _ error: NSError, frameLength: AVAudioFrameCount,
+        position: AVAudioFramePosition, length: AVAudioFramePosition
+    ) -> Bool {
+        error.domain == "Foundation._GenericObjCError" && error.code == 0
+            && frameLength == 0 && position >= length
     }
 
     private static func appendMonoSamples(from buffer: AVAudioPCMBuffer, to samples: inout [Float]) throws {

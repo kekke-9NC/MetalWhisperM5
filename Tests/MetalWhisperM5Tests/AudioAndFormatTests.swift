@@ -29,6 +29,21 @@ final class AudioAndFormatTests: XCTestCase {
         try file.write(from: buffer)
     }
 
+    func testGenericEOFRequiresEmptyBufferAtOrPastReportedEnd() {
+        let error = NSError(domain: "Foundation._GenericObjCError", code: 0)
+        XCTAssertTrue(AudioLoader.isGenericEOF(error, frameLength: 0, position: 100, length: 100))
+        XCTAssertTrue(AudioLoader.isGenericEOF(error, frameLength: 0, position: 101, length: 100))
+        XCTAssertFalse(AudioLoader.isGenericEOF(error, frameLength: 0, position: 99, length: 100))
+        XCTAssertFalse(AudioLoader.isGenericEOF(error, frameLength: 1, position: 100, length: 100))
+    }
+
+    func testGenericEOFRequiresExactErrorDomainAndCode() {
+        let otherDomain = NSError(domain: NSOSStatusErrorDomain, code: 0)
+        let otherCode = NSError(domain: "Foundation._GenericObjCError", code: 1)
+        XCTAssertFalse(AudioLoader.isGenericEOF(otherDomain, frameLength: 0, position: 100, length: 100))
+        XCTAssertFalse(AudioLoader.isGenericEOF(otherCode, frameLength: 0, position: 100, length: 100))
+    }
+
     func testUnderestimatedLengthDoesNotTruncateDirectOrConvertedAudio() throws {
         for rate in [16_000, 44_100] {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
