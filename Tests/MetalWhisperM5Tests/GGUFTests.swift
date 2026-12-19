@@ -33,7 +33,7 @@ final class GGUFTests: XCTestCase {
         XCTAssertThrowsError(try MetalWhisperModel.readIndex(header))
     }
 
-    func testMalformedTensorDirectory() throws {
+    func testMalformedVocabularyAndTensorDirectory() throws {
         guard let path = ProcessInfo.processInfo.environment["METAL_WHISPER_GGUF"] else {
             throw XCTSkip("Set METAL_WHISPER_GGUF to the large-v3 Q8_0 file")
         }
@@ -54,6 +54,20 @@ final class GGUFTests: XCTestCase {
                 XCTAssertTrue(detail.contains(reason), detail, line: line)
             }
         }
+        // Array type, element type and count precede the length-prefixed strings.
+        let tokens = try XCTUnwrap(prefix.range(of: Data("tokenizer.ggml.tokens".utf8)))
+        let first = tokens.upperBound + 4 + 4 + 8
+        guard first + 18 <= prefix.count else { return XCTFail("Short vocabulary") }
+        func replacingFirstToken(_ text: String) -> Data {
+            var data = prefix
+            data[first] = UInt8(text.utf8.count)
+            data.replaceSubrange((first + 8)..<(first + 9), with: text.utf8)
+            return data
+        }
+        check(replacingFirstToken("\""), "duplicate text token 1")
+        check(replacingFirstToken(""), "empty text token 0")
+        check(replacingFirstToken("!~!~"), "incomplete byte vocabulary")
+
         var invalid = prefix
         invalid[type] = 8
         check(invalid, "type for frontend.mel_filterbank")

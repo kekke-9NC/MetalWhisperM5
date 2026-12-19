@@ -51,6 +51,26 @@ final class Q8DecoderTests: XCTestCase {
         }
     }
 
+    func testPackedQ8PreferencePreservesGGMLBackend() throws {
+        guard let path = ProcessInfo.processInfo.environment["METAL_WHISPER_GGML"],
+              let device = MTLCreateSystemDefaultDevice(),
+              MetalWhisperKernels.supportsApple10Optimizations(device: device) else {
+            throw XCTSkip("Requires Apple10 and METAL_WHISPER_GGML")
+        }
+        func backend(keepPacked: Bool) throws -> MetalWhisperDecoderBackend {
+            try autoreleasepool {
+                let engine = try MetalWhisperEngine(
+                    modelURL: URL(fileURLWithPath: path),
+                    configuration: .init(keepQ8DecoderPacked: keepPacked)
+                )
+                XCTAssertFalse(engine.usesDirectQ8Decoder)
+                return engine.decoderBackend
+            }
+        }
+        let automatic = try backend(keepPacked: false)
+        XCTAssertEqual(try backend(keepPacked: true), automatic)
+    }
+
     func testGGUFWideThenNarrow() throws {
         guard let path = ProcessInfo.processInfo.environment["METAL_WHISPER_GGUF"],
               let device = MTLCreateSystemDefaultDevice(),

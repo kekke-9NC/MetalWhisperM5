@@ -46,7 +46,8 @@ final class DictionaryTests: XCTestCase {
     func testDigitalSilenceAndQuietSpeech() {
         XCTAssertTrue(WhisperDictionary.isSilent(Array(repeating: 0, count: 480_000)))
         XCTAssertTrue(WhisperDictionary.isSilent(Array(repeating: 0.2, count: 1600)))
-        XCTAssertTrue(WhisperDictionary.isSilent([0, -1.0 / 32768, 1.0 / 32768]))
+        let lsb: Float = 1 / 32768
+        XCTAssertTrue(WhisperDictionary.isSilent([0, -lsb, lsb]))
         XCTAssertFalse(WhisperDictionary.isSilent(Array(repeating: 0, count: 16000) + [0.0001]))
     }
 

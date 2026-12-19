@@ -196,6 +196,22 @@ struct GGUFTensorReader {
         }
     }
 
+    private func decodedVocabulary(_ hp: WhisperHParams) throws -> [[UInt8]] {
+        let decoded = try zip(tokens, types).map { try Self.tokenBytes($0, type: $1) }
+        // Both reference files reserve an empty row immediately before EOT.
+        let reserved = WhisperSpecialTokens(nVocab: hp.nVocab).eot - 1
+        guard decoded[reserved].isEmpty else { throw invalid("expected empty reserved token") }
+        var seen = Set<[UInt8]>(minimumCapacity: reserved)
+        var singletons = 0
+        for (id, bytes) in decoded[..<reserved].enumerated() {
+            guard !bytes.isEmpty else { throw invalid("empty text token \(id)") }
+            guard seen.insert(bytes).inserted else { throw invalid("duplicate text token \(id)") }
+            if bytes.count == 1 { singletons += 1 }
+        }
+        guard singletons == 256 else { throw invalid("incomplete byte vocabulary") }
+        return decoded
+    }
+
     private struct Tensor {
         let name: String
         let dims: [Int]
@@ -258,6 +274,7 @@ struct GGUFTensorReader {
         let metadataCount = try count(limit: 4096)
         try readMetadata(metadataCount)
         let hp = try parameters()
+        let vocabulary = try decodedVocabulary(hp)
         let alignment = numbers["general.alignment"] ?? 32
         guard (8...65_536).contains(alignment), alignment.nonzeroBitCount == 1 else {
             throw invalid("invalid alignment")
@@ -299,7 +316,7 @@ struct GGUFTensorReader {
         }
         return try MetalWhisperModel.ModelIndex(
             hparams: hp, melFilters: floats("frontend.mel_filterbank"),
-            tokenBytes: zip(tokens, types).map { try Self.tokenBytes($0, type: $1) },
+            tokenBytes: vocabulary,
             table: table, window: floats("frontend.window")
         )
     }

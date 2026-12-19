@@ -474,13 +474,12 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         let supportsOptimizations = MetalWhisperKernels.supportsApple10Optimizations(device: device)
         let requestedDecoder = configuration.decoderBackend
         let useTensorDecoder = supportsOptimizations && requestedDecoder != .mps
-        let packedOnly = requestedDecoder == .auto && configuration.keepQ8DecoderPacked
         typealias Selection = (
             kernels: MetalWhisperKernels, encoder: MetalWhisperEncoderBackend, crossKV: MetalWhisperCrossKVFormat
         )
         let ready = ParallelCollector<Selection>(count: 1)
         let model = try MetalWhisperModel(
-            modelURL: modelURL, device: device, loadQ5Head: useTensorDecoder && !packedOnly,
+            modelURL: modelURL, device: device, loadQ5Head: useTensorDecoder,
             loadQ5Decoder: useTensorDecoder && requestedDecoder == .tensorQ5,
             loadQ8Decoder: useTensorDecoder && requestedDecoder == .auto
         ) { hp, device in
