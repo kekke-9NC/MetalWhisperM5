@@ -4,6 +4,58 @@ import XCTest
 @testable import MetalWhisperM5
 
 final class Q8DecoderTests: XCTestCase {
+    func testOverdispatchPreservesPadding() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let kernels = try Q8Decoder(device: device)
+        func buffer<T: Numeric>(_ value: T, count: Int) throws -> MTLBuffer {
+            let length = count * MemoryLayout<T>.stride
+            let result = try XCTUnwrap(device.makeBuffer(length: length, options: .storageModeShared))
+            result.contents().initializeMemory(as: T.self, repeating: value, count: count)
+            return result
+        }
+        // Pad inputs too, so a missing guard causes a deterministic sentinel mismatch.
+        let indices = try buffer(UInt32(0), count: 2)
+        let codes = try buffer(Int8(3), count: 64)
+        let scales = try buffer(Float16(2), count: 2)
+        let positions = try buffer(Float(1), count: 64)
+        let embedded = try buffer(Float16(-1), count: 96)
+        let expanded = try buffer(Float16(-1), count: 64)
+        let cb = try XCTUnwrap(queue.makeCommandBuffer())
+        let encoder = try XCTUnwrap(cb.makeComputeCommandEncoder())
+        var shape = SIMD2<UInt32>(1, 32)
+        encoder.setComputePipelineState(kernels.embedding)
+        encoder.setBuffer(indices, offset: 0, index: 0)
+        encoder.setBuffer(indices, offset: 0, index: 1)
+        encoder.setBuffer(codes, offset: 0, index: 2)
+        encoder.setBuffer(positions, offset: 0, index: 3)
+        encoder.setBuffer(embedded, offset: 0, index: 4)
+        encoder.setBytes(&shape, length: 8, index: 5)
+        encoder.setBuffer(scales, offset: 0, index: 6)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 2, height: 2, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+        )
+        var vectorCount: UInt32 = 8
+        encoder.setComputePipelineState(kernels.expand)
+        encoder.setBuffer(codes, offset: 0, index: 0)
+        encoder.setBuffer(scales, offset: 0, index: 1)
+        encoder.setBuffer(expanded, offset: 0, index: 2)
+        encoder.setBytes(&vectorCount, length: 4, index: 3)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 16, height: 1, depth: 1)
+        )
+        encoder.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        if let error = cb.error { throw error }
+        let embedding = embedded.contents().assumingMemoryBound(to: Float16.self)
+        let expansion = expanded.contents().assumingMemoryBound(to: Float16.self)
+        for i in 0..<96 { XCTAssertEqual(embedding[i], i < 32 ? 7 : -1) }
+        for i in 0..<64 { XCTAssertEqual(expansion[i], i < 32 ? 6 : -1) }
+    }
+
     func testSplitWeightsAndProjection() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("Metal unavailable") }
         let queue = try XCTUnwrap(device.makeCommandQueue())

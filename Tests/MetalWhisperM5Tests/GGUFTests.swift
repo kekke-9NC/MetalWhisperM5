@@ -11,6 +11,99 @@ final class GGUFTests: XCTestCase {
         XCTAssertThrowsError(try GGUFTensorReader.tokenBytes("", type: 2))
     }
 
+    private func little<T: FixedWidthInteger>(_ value: T) -> Data {
+        withUnsafeBytes(of: value.littleEndian) { Data($0) }
+    }
+
+    private func field(_ key: String, _ type: UInt32, _ value: Data) -> Data {
+        little(UInt64(key.utf8.count)) + Data(key.utf8) + little(type) + value
+    }
+
+    private func array(_ type: UInt32, _ count: UInt64) -> Data {
+        little(type) + little(count)
+    }
+
+    // A sentinel after the test fields proves that parsing resumed at the correct byte.
+    private func checkMetadata(_ fields: [Data], _ reason: String, line: UInt = #line) {
+        var data = Data("GGUF".utf8) + little(UInt32(3)) + little(UInt64(1261))
+        data += little(UInt64(fields.count))
+        for field in fields { data += field }
+        XCTAssertThrowsError(try GGUFTensorReader.read(data), line: line) { error in
+            guard case MetalWhisperError.invalidModelHeader(let detail) = error else {
+                return XCTFail("Unexpected error \(error)", line: line)
+            }
+            XCTAssertEqual(detail, "GGUF: " + reason, line: line)
+        }
+    }
+
+    func testNestedMetadataAndIntegerWidths() {
+        var nested = array(9, 3)
+        nested += array(8, 1) + little(UInt64(3)) + Data("abc".utf8)
+        nested += array(9, 1) + array(2, 2) + little(UInt16(7)) + little(UInt16(8))
+        nested += array(0, 0)
+        let sentinel = field("sentinel", 4, little(UInt32(0)))
+        checkMetadata([
+            field("extra", 9, nested), field("u8", 0, little(UInt8.max)), field("i8", 1, little(Int8.min)),
+            field("u16", 2, little(UInt16.max)), field("i16", 3, little(Int16.min)),
+            field("i32", 5, little(Int32.min)), field("u64", 10, little(UInt64.max)),
+            field("i64", 11, little(Int64.min)), sentinel, sentinel
+        ], "duplicate key sentinel")
+        checkMetadata([field("general.alignment", 5, little(Int32(32)))], "alignment must be uint32")
+    }
+
+    func testRequiredParametersAcceptMixedIntegerWidths() {
+        let sp = WhisperSpecialTokens(nVocab: 51_866)
+        var fields = [
+            field("general.architecture", 8, little(UInt64(7)) + Data("whisper".utf8)),
+            field("tokenizer.ggml.model", 8, little(UInt64(4)) + Data("gpt2".utf8)),
+            field("tokenizer.ggml.merges", 9, array(8, 50_000) + Data(count: 8 * 50_000)),
+            field("stt.whisper.encoder.n_layers", 0, little(UInt8(32))),
+            field("stt.whisper.encoder.n_heads", 1, little(Int8(20))),
+            field("stt.whisper.encoder.d_model", 2, little(UInt16(1280))),
+            field("stt.whisper.encoder.ffn_dim", 3, little(Int16(5120))),
+            field("stt.whisper.encoder.num_mel_bins", 5, little(Int32(128))),
+            field("stt.whisper.decoder.vocab_size", 11, little(Int64(51_866)))
+        ]
+        let decoder = [
+            "decoder.n_layers": 32, "decoder.n_heads": 20, "decoder.d_model": 1280,
+            "decoder.ffn_dim": 5120, "decoder.max_target_positions": 448, "sot_token_id": sp.sot,
+            "transcribe_token_id": sp.transcribe, "translate_token_id": sp.translate,
+            "prev_sot_token_id": sp.prev, "no_timestamps_token_id": sp.noTimestamps
+        ]
+        for (key, value) in decoder {
+            fields.append(field("stt.whisper." + key, 4, little(UInt32(value))))
+        }
+        let frontend = ["num_mels": 128, "sample_rate": 16_000, "n_fft": 400, "win_length": 400, "hop_length": 160]
+        for (key, value) in frontend {
+            fields.append(field("stt.frontend." + key, 4, little(UInt32(value))))
+        }
+        // Only the frontend string settings are absent at this stage of validation.
+        let key = "stt.whisper.encoder.max_source_positions"
+        checkMetadata(fields + [field(key, 10, little(UInt64(1500)))], "incompatible frontend")
+        checkMetadata(fields + [field(key, 10, little(UInt64.max))], "missing or unsupported encoder.max_source_positions")
+    }
+
+    func testNestedMetadataLimits() {
+        var nested = array(0, 1) + Data([42])
+        for _ in 1..<8 { nested = array(9, 1) + nested }
+        checkMetadata([field("extra", 9, nested)], "missing or invalid tokenizer.ggml.merges")
+        checkMetadata([field("extra", 9, array(9, 1) + nested)], "array nesting too deep")
+        checkMetadata([field("extra", 9, array(9, 1) + array(10, 2))], "truncated metadata")
+        checkMetadata([field("extra", 9, array(9, 1) + array(8, UInt64.max))], "invalid length or offset")
+
+        var wide = array(9, 10)
+        for _ in 0..<9 { wide += array(0, 100_000) + Data(count: 100_000) }
+        wide += array(0, 100_000)
+        checkMetadata([field("extra", 9, wide)], "too many array elements")
+    }
+
+    func testModelErrorDescriptions() {
+        XCTAssertEqual(MetalWhisperError.invalidModelHeader("GGUF: invalid alignment").errorDescription,
+                       "Could not read the Whisper model: GGUF: invalid alignment")
+        XCTAssertEqual(MetalWhisperError.unsupportedQuantization(99, "weight").errorDescription,
+                       "Unsupported tensor type 99 for weight.")
+    }
+
     func testMalformedHeaders() {
         var header = Data("GGUF".utf8)
         func append<T: FixedWidthInteger>(_ value: T) {

@@ -7,17 +7,24 @@ enum AudioLoader {
 
     static func load16kHzMono(from url: URL) throws -> [Float] {
         let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        return try load16kHzMono(file: file, estimatedFrames: file.length)
+    }
+
+    static func load16kHzMono(file: AVAudioFile, estimatedFrames: AVAudioFramePosition) throws -> [Float] {
         let source = file.processingFormat
-        let sourceFrames = file.length
         guard let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 32_768) else {
             throw MetalWhisperError.invalidAudioInput
         }
 
+        // Compressed streams may report an approximate length. Bound the initial
+        // allocation and let the decoder determine where the stream ends.
         var samples: [Float] = []
+        let estimate = Double(max(0, estimatedFrames)) * Double(sampleRate) / source.sampleRate
+        if estimate.isFinite { samples.reserveCapacity(Int(min(estimate, Double(sampleRate * 60)))) }
         if source.sampleRate == Double(sampleRate), source.channelCount == 1 {
             while true {
                 try Task.checkCancellation()
-                guard try read(file, into: input, totalFrames: sourceFrames, requested: input.frameCapacity) else {
+                guard try read(file, into: input, requested: input.frameCapacity) else {
                     break
                 }
                 try appendMonoSamples(from: input, to: &samples)
@@ -30,7 +37,7 @@ enum AudioLoader {
                 throw MetalWhisperError.invalidAudioInput
             }
             converter.downmix = true
-            let reader = ConverterInput(file: file, buffer: input, totalFrames: sourceFrames)
+            let reader = ConverterInput(file: file, buffer: input)
             while true {
                 try Task.checkCancellation()
                 var conversionError: NSError?
@@ -113,14 +120,12 @@ enum AudioLoader {
     private final class ConverterInput: @unchecked Sendable {
         private let file: AVAudioFile
         private let buffer: AVAudioPCMBuffer
-        private let totalFrames: AVAudioFramePosition
         private(set) var reachedEnd = false
         private(set) var error: Error?
 
-        init(file: AVAudioFile, buffer: AVAudioPCMBuffer, totalFrames: AVAudioFramePosition) {
+        init(file: AVAudioFile, buffer: AVAudioPCMBuffer) {
             self.file = file
             self.buffer = buffer
-            self.totalFrames = totalFrames
         }
 
         func next(
@@ -128,7 +133,7 @@ enum AudioLoader {
         ) -> AVAudioPCMBuffer? {
             if !reachedEnd {
                 do {
-                    if try AudioLoader.read(file, into: buffer, totalFrames: totalFrames, requested: requested) {
+                    if try AudioLoader.read(file, into: buffer, requested: requested) {
                         status.pointee = .haveData
                         return buffer
                     }
@@ -143,12 +148,10 @@ enum AudioLoader {
     }
 
     private static func read(
-        _ file: AVAudioFile, into buffer: AVAudioPCMBuffer, totalFrames: AVAudioFramePosition,
+        _ file: AVAudioFile, into buffer: AVAudioPCMBuffer,
         requested: AVAudioFrameCount
     ) throws -> Bool {
-        let remaining = totalFrames - file.framePosition
-        guard remaining > 0 else { return false }
-        let frames = AVAudioFrameCount(min(remaining, Int64(requested), Int64(buffer.frameCapacity)))
+        let frames = min(requested, buffer.frameCapacity)
         guard frames > 0 else { return false }
         buffer.frameLength = 0
         do {
@@ -156,8 +159,22 @@ enum AudioLoader {
         } catch let error as NSError where error.domain == NSOSStatusErrorDomain
             && error.code == Int(kAudioFileEndOfFileError) {
             // Some decoders return an EOF status instead of a zero-length buffer.
+        } catch let error as NSError where isGenericEOF(
+            error, frameLength: buffer.frameLength, position: file.framePosition, length: file.length
+        ) {
+            return false
         }
         return buffer.frameLength > 0
+    }
+
+    // Some AVAudioFile reads surface a generic Foundation error at EOF.
+    // Only consult the reported length after a failed read, since it can be underestimated.
+    static func isGenericEOF(
+        _ error: NSError, frameLength: AVAudioFrameCount,
+        position: AVAudioFramePosition, length: AVAudioFramePosition
+    ) -> Bool {
+        error.domain == "Foundation._GenericObjCError" && error.code == 0
+            && frameLength == 0 && position >= length
     }
 
     private static func appendMonoSamples(from buffer: AVAudioPCMBuffer, to samples: inout [Float]) throws {

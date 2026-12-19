@@ -54,13 +54,16 @@ struct Q8Decoder {
         device const float* pos, device half* out, constant uint2& shape,
         device const half* scales, uint2 gid [[thread_position_in_grid]]
     ) {
+        if (gid.x >= shape.y || gid.y >= shape.x) return;
         const uint i = tokens[gid.y] * shape.y + gid.x;
         const half value = half(codes[i]) * scales[i / 32];
         out[gid.y * shape.y + gid.x] = half(float(value) + pos[positions[gid.y] * shape.y + gid.x]);
     }
 
     kernel void expand_q8(device const char4* codes, device const half* scales,
-                          device half4* out, uint i [[thread_position_in_grid]]) {
+                          device half4* out, constant uint& vectorCount,
+                          uint i [[thread_position_in_grid]]) {
+        if (i >= vectorCount) return;
         out[i] = half4(codes[i]) * scales[i / 8];
     }
 

@@ -5,6 +5,68 @@ import XCTest
 @testable import MetalWhisperM5
 
 final class AudioAndFormatTests: XCTestCase {
+    // Three seconds with a tone only in the last half-second.
+    private func writeTailTone(to url: URL, rate: Int, compressed: Bool) throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1))
+        let count = 3 * rate
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)))
+        buffer.frameLength = buffer.frameCapacity
+        let samples = try XCTUnwrap(buffer.floatChannelData?.pointee)
+        for index in 0..<count {
+            let phase = 2 * Double.pi * 440 * Double(index) / Double(rate)
+            samples[index] = index < count - rate / 2 ? 0 : Float(0.5 * sin(phase))
+        }
+        var settings = format.settings
+        settings.removeValue(forKey: AVLinearPCMIsNonInterleaved)
+        if compressed {
+            settings = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: Double(rate),
+                AVNumberOfChannelsKey: 1, AVEncoderBitRateStrategyKey: AVAudioBitRateStrategy_Variable,
+                AVEncoderAudioQualityForVBRKey: AVAudioQuality.high.rawValue
+            ]
+        }
+        let file = try AVAudioFile(forWriting: url, settings: settings)
+        try file.write(from: buffer)
+    }
+
+    func testGenericEOFRequiresEmptyBufferAtOrPastReportedEnd() {
+        let error = NSError(domain: "Foundation._GenericObjCError", code: 0)
+        XCTAssertTrue(AudioLoader.isGenericEOF(error, frameLength: 0, position: 100, length: 100))
+        XCTAssertTrue(AudioLoader.isGenericEOF(error, frameLength: 0, position: 101, length: 100))
+        XCTAssertFalse(AudioLoader.isGenericEOF(error, frameLength: 0, position: 99, length: 100))
+        XCTAssertFalse(AudioLoader.isGenericEOF(error, frameLength: 1, position: 100, length: 100))
+    }
+
+    func testGenericEOFRequiresExactErrorDomainAndCode() {
+        let otherDomain = NSError(domain: NSOSStatusErrorDomain, code: 0)
+        let otherCode = NSError(domain: "Foundation._GenericObjCError", code: 1)
+        XCTAssertFalse(AudioLoader.isGenericEOF(otherDomain, frameLength: 0, position: 100, length: 100))
+        XCTAssertFalse(AudioLoader.isGenericEOF(otherCode, frameLength: 0, position: 100, length: 100))
+    }
+
+    func testUnderestimatedLengthDoesNotTruncateDirectOrConvertedAudio() throws {
+        for rate in [16_000, 44_100] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+            defer { try? FileManager.default.removeItem(at: url) }
+            try writeTailTone(to: url, rate: rate, compressed: false)
+            let file = try AVAudioFile(forReading: url)
+            let samples = try AudioLoader.load16kHzMono(file: file, estimatedFrames: AVAudioFramePosition(rate))
+            XCTAssertEqual(samples.count, 48_000)
+            XCTAssertTrue(samples.suffix(800).contains { abs($0) > 0.3 })
+        }
+    }
+
+    func testVBRCompressedAudioRetainsTail() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".m4a")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try writeTailTone(to: url, rate: 44_100, compressed: true)
+        let samples = try AudioLoader.load16kHzMono(from: url)
+        // Allow encoder priming/padding while checking the decoded tail.
+        XCTAssertEqual(Double(samples.count), 48_000, accuracy: 1600)
+        XCTAssertTrue(samples.prefix(32_000).allSatisfy { abs($0) < 0.01 })
+        XCTAssertTrue(samples.suffix(3200).contains { abs($0) > 0.2 })
+    }
+
     func testStereoWAVResamplesAndSplitsAtThirtySeconds() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

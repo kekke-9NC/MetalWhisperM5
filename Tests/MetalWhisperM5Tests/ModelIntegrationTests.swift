@@ -68,7 +68,9 @@ final class ModelIntegrationTests: XCTestCase {
         let (modelURL, audioURL, directory) = try await fixture()
         defer { try? FileManager.default.removeItem(at: directory) }
         let samples = try AudioLoader.load16kHzMono(from: audioURL)
-        let engine = try MetalWhisperEngine(modelURL: modelURL, configuration: .init(maxBatchPacks: 2))
+        let engine = try MetalWhisperEngine(
+            modelURL: modelURL, configuration: .init(maxBatchPacks: 2, enableProfiling: true)
+        )
         var options = MetalWhisperDecodeOptions(languageCode: "en", temperatureSchedule: [0])
         let baseline = try engine.transcribe(samples16kHz: samples, options: options)
         XCTAssertTrue(baseline.text.lowercased().contains("your country"), baseline.text)
@@ -89,6 +91,24 @@ final class ModelIntegrationTests: XCTestCase {
         let silence = try engine.transcribe(samples16kHz: [Float](repeating: 0, count: samples.count), options: options)
         XCTAssertFalse(silence.text.lowercased().contains("quasar"), silence.text)
         XCTAssertFalse(silence.segments.contains { $0.text.lowercased().contains("quasar") })
+        XCTAssertEqual(silence.profile?.encodedPacks, 0)
+
+        // Skip more than a full prefetch queue between two speech windows.
+        let quiet = MetalWhisperPackInput(samples: [0, 0], durationSeconds: 1)
+        let spoken = MetalWhisperPackInput(samples: samples, durationSeconds: 11)
+        let mixed = [quiet, spoken] + Array(repeating: quiet, count: 20) + [spoken, quiet]
+        let results = try engine.transcribeBatch(packs: mixed, options: options)
+        XCTAssertEqual(results.count, mixed.count)
+        for (index, result) in results.enumerated() {
+            if index == 1 || index == mixed.count - 2 {
+                XCTAssertTrue(result.text.lowercased().contains("ask not"), result.text)
+            } else {
+                XCTAssertEqual(result.text, "")
+                XCTAssertEqual(result.noSpeechProb, 1)
+                XCTAssertEqual(result.encodeMs, 0)
+                XCTAssertEqual(result.decodeMs, 0)
+            }
+        }
 
         // Isolate post-processing from any changes to beam selection.
         options.dictionary = .init(entries: [.init(term: "COUNTRY", aliases: ["country"], boost: 0)], maxPromptTokens: 0)
@@ -105,8 +125,9 @@ final class ModelIntegrationTests: XCTestCase {
         // Force a temperature retry, then reuse both slots for new packs.
         options.temperatureSchedule = [0, 0.01]
         options.compressionRatioThreshold = 0
-        options.dictionary = .init(entries: [.init(term: "country")], maxPromptTokens: 0)
-        let full = MetalWhisperPackInput(samples: samples, durationSeconds: 11)
+        // Sparse speech triggers verification. The caller prompt must not restart it on fallback.
+        options.dictionary = .init(entries: [.init(term: "country")])
+        let full = MetalWhisperPackInput(samples: samples, durationSeconds: 30, initialPrompt: "Speech.")
         let retried = try engine.transcribeBatch(packs: Array(repeating: full, count: 4), options: options)
         XCTAssertEqual(retried.count, 4)
         for pack in retried {

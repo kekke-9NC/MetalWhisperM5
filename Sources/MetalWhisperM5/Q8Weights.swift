@@ -53,8 +53,10 @@ extension Q8Decoder {
             encoder.setBuffer(matrix.buffer, offset: 0, index: 0)
             encoder.setBuffer(matrix.buffer, offset: elements, index: 1)
             encoder.setBuffer(output, offset: 0, index: 2)
+            var vectorCount = UInt32(elements / 4)
+            encoder.setBytes(&vectorCount, length: MemoryLayout<UInt32>.size, index: 3)
             encoder.dispatchThreads(
-                MTLSize(width: elements / 4, height: 1, depth: 1),
+                MTLSize(width: Int(vectorCount), height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
             )
             buffers[ObjectIdentifier(matrix.buffer)] = output

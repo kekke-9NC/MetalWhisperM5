@@ -92,6 +92,17 @@ final class DictionaryTests: XCTestCase {
         XCTAssertFalse(dictionary.preferPrompted("a start", tokens: 2, over: "a start and end", retryTokens: 4))
     }
 
+    func testFailedRetryCannotDisplaceSpeechOrConfirmUnrelatedEcho() throws {
+        let dictionary = try WhisperDictionary(
+            .init(entries: [.init(term: "Orbit")]), tokenizer: tokenizer, limit: 200
+        )
+        for (text, expected) in [("a start", true), ("Orbit", false), ("", false)] {
+            XCTAssertEqual(dictionary.preferPrompted(
+                text, tokens: 2, over: "loop loop loop", retryTokens: 6, retryPassesQuality: false
+            ), expected)
+        }
+    }
+
     func testPromptBudgetAndEcho() throws {
         XCTAssertEqual(tokenizer.dictionaryTokens(" ab"), [256, 98])
         XCTAssertEqual(tokenizer.dictionaryTokens("ab"), [257])
