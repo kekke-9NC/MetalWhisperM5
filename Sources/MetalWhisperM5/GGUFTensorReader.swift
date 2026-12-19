@@ -5,6 +5,11 @@ import Foundation
 struct GGUFTensorReader {
     private let bytes: UnsafeRawBufferPointer
     private var cursor = 0
+    private var remainingArrayElements = 1_000_000
+    private var readingMetadata = false
+    private var remainingBytes: Int {
+        (readingMetadata ? min(bytes.count, 32 * 1024 * 1024) : bytes.count) - cursor
+    }
     private var numbers: [String: Int] = [:]
     private var strings: [String: String] = [:]
     private var tokens: [String] = []
@@ -25,7 +30,7 @@ struct GGUFTensorReader {
 
     private mutating func integer<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
         let size = MemoryLayout<T>.size
-        guard size <= bytes.count - cursor else { throw invalid("unexpected EOF") }
+        guard size <= remainingBytes else { throw invalid("unexpected EOF") }
         defer { cursor += size }
         return T(littleEndian: bytes.loadUnaligned(fromByteOffset: cursor, as: T.self))
     }
@@ -38,7 +43,7 @@ struct GGUFTensorReader {
 
     private mutating func string(limit: Int = 1024) throws -> String {
         let length = try count(limit: limit)
-        guard length <= bytes.count - cursor,
+        guard length <= remainingBytes,
               let result = String(bytes: bytes[cursor..<(cursor + length)], encoding: .utf8) else {
             throw invalid("truncated or invalid UTF-8 string")
         }
@@ -46,7 +51,15 @@ struct GGUFTensorReader {
         return result
     }
 
-    private mutating func skip(type: UInt32, elements: Int) throws {
+    private mutating func arrayHeader() throws -> (UInt32, Int) {
+        let type = try integer(UInt32.self)
+        let length = try count(limit: 100_000)
+        guard length <= remainingArrayElements else { throw invalid("too many array elements") }
+        remainingArrayElements -= length
+        return (type, length)
+    }
+
+    private mutating func skip(type: UInt32, elements: Int, depth: Int = 1) throws {
         let width: Int
         switch type {
         case 0, 1, 7: width = 1
@@ -56,29 +69,47 @@ struct GGUFTensorReader {
         case 8:
             for _ in 0..<elements {
                 let size = try count(limit: 65_536)
-                guard size <= bytes.count - cursor else { throw invalid("truncated string array") }
+                guard size <= remainingBytes else { throw invalid("truncated string array") }
                 cursor += size
+            }
+            return
+        case 9:
+            guard depth < 8 else { throw invalid("array nesting too deep") }
+            for _ in 0..<elements {
+                let (element, length) = try arrayHeader()
+                try skip(type: element, elements: length, depth: depth + 1)
             }
             return
         default: throw invalid("unsupported metadata type \(type)")
         }
-        guard elements <= (bytes.count - cursor) / width else { throw invalid("truncated metadata") }
+        guard elements <= remainingBytes / width else { throw invalid("truncated metadata") }
         cursor += elements * width
     }
 
     private mutating func readMetadata(_ size: Int) throws {
+        readingMetadata = true
+        defer { readingMetadata = false }
         var keys = Set<String>()
         var hasMerges = false
         for _ in 0..<size {
             let key = try string()
             guard keys.insert(key).inserted else { throw invalid("duplicate key \(key)") }
             let type = try integer(UInt32.self)
+            if key == "general.alignment", type != 4 { throw invalid("alignment must be uint32") }
             switch type {
+            case 0: numbers[key] = Int(try integer(UInt8.self))
+            case 1: numbers[key] = Int(try integer(Int8.self))
+            case 2: numbers[key] = Int(try integer(UInt16.self))
+            case 3: numbers[key] = Int(try integer(Int16.self))
             case 4: numbers[key] = Int(try integer(UInt32.self))
+            case 5: numbers[key] = Int(try integer(Int32.self))
+            // Out-of-range values cannot match required parameters. Unknown keys
+            // may legitimately contain the full unsigned range.
+            case 10: numbers[key] = Int(exactly: try integer(UInt64.self))
+            case 11: numbers[key] = Int(exactly: try integer(Int64.self))
             case 8: strings[key] = try string(limit: 65_536)
             case 9:
-                let element = try integer(UInt32.self)
-                let n = try count(limit: 100_000)
+                let (element, n) = try arrayHeader()
                 switch (key, element) {
                 case ("tokenizer.ggml.tokens", 8):
                     guard n == 51_866 else { throw invalid(key) }
@@ -99,14 +130,10 @@ struct GGUFTensorReader {
                 }
             default: try skip(type: type, elements: 1)
             }
-            guard cursor <= 32 * 1024 * 1024 else { throw invalid("metadata too large") }
         }
         guard hasMerges else { throw invalid("missing or invalid tokenizer.ggml.merges") }
         if keys.contains("stt.variant"), strings["stt.variant"] != "whisper-large-v3" {
             throw invalid("unsupported variant")
-        }
-        if keys.contains("general.alignment"), numbers["general.alignment"] == nil {
-            throw invalid("alignment must be uint32")
         }
     }
 

@@ -168,18 +168,23 @@ struct MetalWhisperKVSlotPool {
 
 /// CPU workers compute a bounded number of mels ahead of the GPU. Only the
 /// decoder thread copies finished mels into the shared Metal staging buffer.
-private final class MetalWhisperMelPrefetcher: @unchecked Sendable {
-    private let extractor: WhisperLogMelExtractor
-    private let queue = DispatchQueue(label: "MetalWhisperM5.log-mel", qos: .userInitiated, attributes: .concurrent)
+final class MetalWhisperMelPrefetcher: @unchecked Sendable {
+    static let workerLimit = 3
+    private let extract: @Sendable ([Float]) -> [Float]
+    private let queue = OperationQueue()
     private let condition = NSCondition()
-    private let workers = DispatchGroup()
+    private var cancelled = false
     private let detectSilence: Bool
-    private var ready: [Int: (mel: [Float], silent: Bool)] = [:]
+    // An empty mel marks digital silence. Only the decoder advances scheduled.
+    private var ready: [Int: [Float]] = [:]
     private var scheduled = 0
 
-    init(extractor: WhisperLogMelExtractor, detectSilence: Bool) {
+    init(detectSilence: Bool, extract: @escaping @Sendable ([Float]) -> [Float]) {
         self.detectSilence = detectSilence
-        self.extractor = extractor
+        self.extract = extract
+        queue.name = "MetalWhisperM5.log-mel"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = Self.workerLimit
     }
 
     func schedule(packs: [MetalWhisperPackInput], upTo limit: Int) {
@@ -188,35 +193,53 @@ private final class MetalWhisperMelPrefetcher: @unchecked Sendable {
             let index = scheduled
             let makeSamples = packs[index].makeSamples
             scheduled += 1
-            queue.async(group: workers) {
+            queue.addOperation {
+                guard !self.condition.withLock({ self.cancelled }) else { return }
                 let samples = makeSamples()
                 let silent = self.detectSilence && WhisperDictionary.isSilent(samples)
-                let mel = self.extractor.extractTimeMajor(samples: samples)
+                guard !self.condition.withLock({ self.cancelled }) else { return }
+                let mel = silent ? [] : self.extract(samples)
                 self.condition.lock()
-                self.ready[index] = (mel, silent)
+                self.ready[index] = mel
                 self.condition.signal()
                 self.condition.unlock()
             }
         }
     }
 
-    func take(index: Int) -> (mel: [Float], silent: Bool) {
+    func take(index: Int) throws -> [Float] {
         condition.lock()
         defer { condition.unlock() }
-        while ready[index] == nil {
-            condition.wait()
+        while !cancelled {
+            try Task.checkCancellation()
+            if let mel = ready.removeValue(forKey: index) { return mel }
+            // Task cancellation cannot directly signal a synchronous NSCondition wait.
+            _ = condition.wait(until: Date(timeIntervalSinceNow: 0.01))
         }
-        return ready.removeValue(forKey: index)!
+        throw CancellationError()
+    }
+
+    func cancel() {
+        condition.withLock {
+            cancelled = true
+            condition.broadcast()
+        }
+        queue.cancelAllOperations()
     }
 
     func waitForWorkers() {
-        workers.wait()
+        queue.waitUntilAllOperationsAreFinished()
     }
+}
+
+func requireMetalEncoder<T>(_ encoder: T?) throws -> T {
+    guard let encoder else { throw MetalWhisperError.metalUnavailable }
+    return encoder
 }
 
 /// Optional per-call profiling. The MPS encoder submits its GPU
 /// stages separately on the same queue while profiling.
-private final class MetalWhisperProfile {
+final class MetalWhisperProfile {
     enum EncoderStage {
         case convolution, attention, linear, crossKV, fused
     }
@@ -231,10 +254,10 @@ private final class MetalWhisperProfile {
     private var decodeRows = 0
     private var decodeAheadHits = 0
     private var decodeAheadPrepared = 0
-    private var decodeAheadCpuMs = 0.0
+    private(set) var decodeAheadCpuMs = 0.0
     private var decodeStepCpuEncodeMs = 0.0
-    private var decodeStepSubmitMs = 0.0
-    private var decodeStepGpuWaitMs = 0.0
+    private(set) var decodeStepSubmitMs = 0.0
+    private(set) var decodeStepGpuWaitMs = 0.0
     private var decodeStepGpuMs = 0.0
     var melWaitMs = 0.0
     var encodeTotalMs = 0.0
@@ -261,12 +284,13 @@ private final class MetalWhisperProfile {
     }
 
     func recordDecodeStep(
-        _ command: MTLCommandBuffer,
+        gpuSeconds: Double,
         rows: Int,
         reused: Bool,
         aheadCpuMs: Double?,
         start: Double,
         submit: Double,
+        committed: Double,
         wait: Double,
         end: Double
     ) {
@@ -278,9 +302,9 @@ private final class MetalWhisperProfile {
         }
         decodeRows += rows
         decodeStepCpuEncodeMs += (submit - start) * 1000
-        decodeStepSubmitMs += (wait - submit) * 1000
+        decodeStepSubmitMs += (committed - submit) * 1000
         decodeStepGpuWaitMs += (end - wait) * 1000
-        decodeStepGpuMs += (command.gpuEndTime - command.gpuStartTime) * 1000
+        decodeStepGpuMs += gpuSeconds * 1000
     }
 
     func report(
@@ -1007,11 +1031,16 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         let defaultLanguage = explicitLanguage ?? specials.sot + 1
         let promptLimit = Self.promptTokenLimit(context: hp.nTextCtx)
 
-        let prefetcher = MetalWhisperMelPrefetcher(extractor: model.melExtractor, detectSilence: dictionary != nil)
+        let prefetcher = MetalWhisperMelPrefetcher(detectSilence: dictionary != nil) { [extractor = model.melExtractor] in
+            extractor.extractTimeMajor(samples: $0)
+        }
         let melStride = model.melExtractor.frameCount * hp.nMels
         let prefetchDepth = min(18, crossCount + 2)
         prefetcher.schedule(packs: packs, upTo: prefetchDepth)
-        defer { prefetcher.waitForWorkers() }
+        defer {
+            prefetcher.cancel()
+            prefetcher.waitForWorkers()
+        }
 
         var active: [PackDecodeState] = []
         var awaitingPrefill: [PackDecodeState] = []
@@ -1023,16 +1052,26 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             try Task.checkCancellation()
 
             while nextInput < packs.count && slots.freeCrossCount > 0 {
-                let count = min(encoderPacksPerPass, packs.count - nextInput, slots.freeCrossCount)
+                let capacity = min(encoderPacksPerPass, slots.freeCrossCount)
                 let melStart = CFAbsoluteTimeGetCurrent()
                 var crossSlots: [Int] = []
-                var silentSlots: Set<Int> = []
-                for local in 0..<count {
-                    let crossSlot = slots.takeCrossSlot()!
-                    crossSlots.append(crossSlot)
-                    let (mel, silent) = prefetcher.take(index: nextInput + local)
-                    if silent { silentSlots.insert(crossSlot) }
-                    let byteOffset = local * melStride * MemoryLayout<Float>.stride
+                var inputIndices: [Int] = []
+                while nextInput < packs.count && crossSlots.count < capacity {
+                    let inputIndex = nextInput
+                    let mel = try prefetcher.take(index: inputIndex)
+                    nextInput += 1
+                    prefetcher.schedule(packs: packs, upTo: nextInput + prefetchDepth)
+                    if mel.isEmpty {
+                        results[inputIndex] = MetalWhisperDecodeResult(
+                            text: "", detectedLanguage: hp.isMultilingual ? options.languageCode : "en",
+                            noSpeechProb: 1, avgLogProb: 0, compressionRatio: 0,
+                            temperatureUsed: temperatures[0], segments: [], melMs: 0, encodeMs: 0, decodeMs: 0
+                        )
+                        continue
+                    }
+                    let byteOffset = crossSlots.count * melStride * MemoryLayout<Float>.stride
+                    inputIndices.append(inputIndex)
+                    crossSlots.append(slots.takeCrossSlot()!)
                     mel.withUnsafeBytes { bytes in
                         melInBuf.contents().advanced(by: byteOffset)
                             .copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
@@ -1040,8 +1079,9 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 }
                 let stagingMs = (CFAbsoluteTimeGetCurrent() - melStart) * 1000
                 profile?.melWaitMs += stagingMs
+                let count = crossSlots.count
+                guard count > 0 else { break }
                 let melMs = stagingMs / Double(count)
-                prefetcher.schedule(packs: packs, upTo: nextInput + count + prefetchDepth)
 
                 let encodeStart = CFAbsoluteTimeGetCurrent()
                 try encodeChunkIntoCrossKV(slots: crossSlots)
@@ -1049,26 +1089,14 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 profile?.encodeTotalMs += elapsedEncodeMs
                 let encodeMs = elapsedEncodeMs / Double(count)
 
-                for crossSlot in crossSlots {
-                    if silentSlots.contains(crossSlot) {
-                        // A dictionary prefix can drive confident list completion even on
-                        // digital silence. Do not prefill, sample or retry such a window.
-                        results[nextInput] = MetalWhisperDecodeResult(
-                            text: "", detectedLanguage: hp.isMultilingual ? options.languageCode : "en",
-                            noSpeechProb: 1, avgLogProb: 0, compressionRatio: 0,
-                            temperatureUsed: temperatures[0], segments: [], melMs: melMs, encodeMs: encodeMs, decodeMs: 0
-                        )
-                        slots.release(crossSlot: crossSlot)
-                        nextInput += 1
-                        continue
-                    }
-                    let input = packs[nextInput]
+                for (inputIndex, crossSlot) in zip(inputIndices, crossSlots) {
+                    let input = packs[inputIndex]
                     var tokens = model.tokenizer.encodePrompt(input.initialPrompt, maxTokens: 512)
                     if let dictionary {
                         // Only the immediately preceding, already finalized source window
                         // can contribute context. Caller-supplied batches are independent.
-                        if continuous, nextInput > 0, dictionary.source.maxPromptTokens > 0,
-                           let previous = results[nextInput - 1],
+                        if continuous, inputIndex > 0, dictionary.source.maxPromptTokens > 0,
+                           let previous = results[inputIndex - 1],
                            previous.noSpeechProb <= options.noSpeechThreshold,
                            previous.avgLogProb >= options.logprobThreshold,
                            previous.compressionRatio <= options.compressionRatioThreshold,
@@ -1078,7 +1106,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                         tokens = dictionary.prefix(context: tokens, limit: promptLimit)
                     }
                     awaitingPrefill.append(PackDecodeState(
-                        inputIndex: nextInput,
+                        inputIndex: inputIndex,
                         crossSlot: crossSlot,
                         durationSeconds: input.durationSeconds,
                         melMs: melMs,
@@ -1089,7 +1117,6 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                         languageID: defaultLanguage,
                         temperatures: temperatures
                     ))
-                    nextInput += 1
                 }
             }
 
@@ -1111,6 +1138,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 awaitingPrefill.removeAll(keepingCapacity: true)
             }
 
+            guard !active.isEmpty else { continue }
             let decodeStart = CFAbsoluteTimeGetCurrent()
             try advanceDecode(
                 &active, beamSize: beamSize, maxSteps: maxSteps, options: options, slots: &slots
@@ -1136,12 +1164,12 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                     temperatureUsed: pack.temperature, useRawConfidence: dictionary != nil
                 )
 
-                if let dictionary, !pack.promptTokens.isEmpty, pack.prompted == nil {
+                if let dictionary, !pack.promptTokens.isEmpty, case .unchecked = pack.promptCheck {
                     let count = best.genTokens.count { $0 < specials.eot }
                     if dictionary.needsPromptCheck(outcome.text, textTokens: count, duration: pack.durationSeconds) {
                         // Verify once against the same audio without dictionary history.
                         // Preserve the caller's prompt, acoustic bias and cross-attention KV.
-                        pack.prompted = (outcome, pack.languageID, count)
+                        pack.promptCheck = .pending(outcome, pack.languageID, count)
                         let initial = packs[pack.inputIndex].initialPrompt
                         pack.promptTokens = Array(model.tokenizer.encodePrompt(initial, maxTokens: 512).suffix(promptLimit))
                         pack.languageID = defaultLanguage
@@ -1151,15 +1179,21 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                         continue
                     }
                 }
-                if let prompted = pack.prompted, prompted.outcome.noSpeechProb <= options.noSpeechThreshold,
-                   prompted.outcome.avgLogProb >= options.logprobThreshold,
-                   prompted.outcome.compressionRatio <= options.compressionRatioThreshold,
-                   let dictionary, dictionary.preferPrompted(
-                       prompted.outcome.text, tokens: prompted.tokenCount, over: outcome.text,
-                       retryTokens: best.genTokens.count(where: { $0 < specials.eot })
-                   ) {
-                    outcome = prompted.outcome
-                    pack.languageID = prompted.languageID
+                if case let .pending(prompted, languageID, tokenCount) = pack.promptCheck {
+                    // The caller prompt may still be present during temperature fallback.
+                    pack.promptCheck = .finished
+                    if prompted.noSpeechProb <= options.noSpeechThreshold,
+                       prompted.avgLogProb >= options.logprobThreshold,
+                       prompted.compressionRatio <= options.compressionRatioThreshold,
+                       let dictionary, dictionary.preferPrompted(
+                           prompted.text, tokens: tokenCount, over: outcome.text,
+                           retryTokens: best.genTokens.count(where: { $0 < specials.eot }),
+                           retryPassesQuality: outcome.avgLogProb >= options.logprobThreshold
+                               && outcome.compressionRatio <= options.compressionRatioThreshold
+                       ) {
+                        outcome = prompted
+                        pack.languageID = languageID
+                    }
                 }
 
                 if let dictionary, (outcome.noSpeechProb > options.noSpeechThreshold
@@ -1431,7 +1465,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
 
         // Conv1 im2col + GEMM
         do {
-            let enc = cb.makeComputeCommandEncoder()!
+            let enc = try requireMetalEncoder(cb.makeComputeCommandEncoder())
             enc.setComputePipelineState(kernels.im2colConv1DF32ToF16)
             var p1 = Im2ColParams(
                 P: UInt32(subP), T_in: UInt32(T_mel), T_out: UInt32(T_mel),
@@ -1449,7 +1483,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         encodeMPSGemm(cb: cb, M: rowsMel, N: D, K: 3 * hp.nMels, aBuf: im2colBuf, bBuf: model.conv1W_F16, cBuf: conv1OutBuf)
 
         do {
-            let enc = cb.makeComputeCommandEncoder()!
+            let enc = try requireMetalEncoder(cb.makeComputeCommandEncoder())
             enc.setComputePipelineState(kernels.addBiasGeluPosF16)
             var bg1 = BiasGeluPosParams(rows: UInt32(rowsMel), T: UInt32(T_mel), D: UInt32(D), usePos: 0)
             enc.setBuffer(conv1OutBuf, offset: 0, index: 0)
@@ -1481,7 +1515,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
 
         var d32 = UInt32(D)
         do {
-            let enc = cb.makeComputeCommandEncoder()!
+            let enc = try requireMetalEncoder(cb.makeComputeCommandEncoder())
             enc.setComputePipelineState(kernels.addBiasGeluPosF16)
             var bg2 = BiasGeluPosParams(rows: UInt32(rowsEnc), T: UInt32(T), D: UInt32(D), usePos: 1)
             enc.setBuffer(encHiddenBuf, offset: 0, index: 0)
@@ -1525,7 +1559,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             encodeMPSGemm(cb: cb, M: rowsEnc, N: 3 * D, K: D, aBuf: encNormBuf, bBuf: blk.qkvW_F16, cBuf: encQKVBuf)
 
             do {
-                var enc = cb.makeComputeCommandEncoder()!
+                var enc = try requireMetalEncoder(cb.makeComputeCommandEncoder())
                 enc.setComputePipelineState(kernels.addBiasSplitQKVF16)
                 enc.setBuffer(encQKVBuf, offset: 0, index: 0)
                 enc.setBuffer(blk.qkvB_F32, offset: 0, index: 1)
@@ -1541,7 +1575,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 if profile != nil {
                     enc.endEncoding()
                     try startStage(.attention)
-                    enc = cb.makeComputeCommandEncoder()!
+                    enc = try requireMetalEncoder(cb.makeComputeCommandEncoder())
                 }
                 enc.setBuffer(encQBuf, offset: 0, index: 0)
                 enc.setBuffer(encKBuf, offset: 0, index: 1)
@@ -1573,7 +1607,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             encodeMPSGemm(cb: cb, M: rowsEnc, N: D, K: D, aBuf: encTmpBuf, bBuf: blk.outW_F16, cBuf: encNormBuf)
 
             do {
-                let enc = cb.makeComputeCommandEncoder()!
+                let enc = try requireMetalEncoder(cb.makeComputeCommandEncoder())
                 enc.setComputePipelineState(kernels.addBiasResidualLayerNormF16)
                 enc.setBuffer(encHiddenBuf, offset: 0, index: 0)
                 enc.setBuffer(encNormBuf, offset: 0, index: 1)
@@ -1592,7 +1626,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             encodeMPSGemm(cb: cb, M: rowsEnc, N: 4 * D, K: D, aBuf: encTmpBuf, bBuf: blk.fc1W_F16, cBuf: encMLPBuf)
 
             do {
-                let enc = cb.makeComputeCommandEncoder()!
+                let enc = try requireMetalEncoder(cb.makeComputeCommandEncoder())
                 enc.setComputePipelineState(kernels.addBiasGeluF16)
                 var mlpParams = BiasGeluParams(rows: UInt32(rowsEnc), D: UInt32(4 * D))
                 enc.setBuffer(encMLPBuf, offset: 0, index: 0)
@@ -1610,7 +1644,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             let nextLnW = (layer + 1 < hp.nAudioLayer) ? model.encBlocks[layer + 1].attnLnW : model.encLnPostW
             let nextLnB = (layer + 1 < hp.nAudioLayer) ? model.encBlocks[layer + 1].attnLnB : model.encLnPostB
             do {
-                let enc = cb.makeComputeCommandEncoder()!
+                let enc = try requireMetalEncoder(cb.makeComputeCommandEncoder())
                 enc.setComputePipelineState(kernels.addBiasResidualLayerNormF16)
                 enc.setBuffer(encHiddenBuf, offset: 0, index: 0)
                 enc.setBuffer(encTmpBuf, offset: 0, index: 1)
@@ -1639,7 +1673,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 cb: cb, M: rowsEnc, N: 2 * D, K: D,
                 aBuf: encNormBuf, bBuf: dBlk.crossKV_F16, cBuf: encCrossKVScratchBuf
             )
-            let enc = cb.makeComputeCommandEncoder()!
+            let enc = try requireMetalEncoder(cb.makeComputeCommandEncoder())
             encodeCrossKVProjection(
                 enc, bias: dBlk.crossKV_B, slots: subP, slotIDs: slotIDs,
                 layerOffset: layer * layerElems, cache: crossKV
@@ -1724,7 +1758,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         isPrefill: Bool,
         sharedEncoder: MTLComputeCommandEncoder? = nil,
         useQ5Layers: Bool = false
-    ) {
+    ) throws {
         let hp = model.hparams
         let D = hp.nTextState
         let nHeads = hp.nTextHead
@@ -1734,8 +1768,8 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         let crossKV = crossKV!
         let selfLayerStride = selfKV.slotCapacity * D
 
-        func beginPass() -> MTLComputeCommandEncoder {
-            sharedEncoder ?? cb.makeComputeCommandEncoder()!
+        func beginPass() throws -> MTLComputeCommandEncoder {
+            try requireMetalEncoder(sharedEncoder ?? cb.makeComputeCommandEncoder())
         }
 
         func finishPass(_ encoder: MTLComputeCommandEncoder) {
@@ -1765,13 +1799,13 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         func residualProjectionAndLayerNorm(
             inner: Int, input: MTLBuffer, weights: DecoderMatrix, q5: MetalWhisperQ5Weights?,
             projectionBias: MTLBuffer, lnWeights: MTLBuffer, lnBias: MTLBuffer
-        ) {
+        ) throws {
             let moments = sharedEncoder == nil ? nil : decResidualMoments
             gemm(
                 D, inner: inner, input: input, weights: weights, q5: q5,
                 output: moments ?? decTmpBuf, epilogue: .residual, bias: projectionBias
             )
-            let encoder = beginPass()
+            let encoder = try beginPass()
             if let moments, let residualLayerNorm = tensorDecoder?.residualLayerNorm {
                 encoder.setComputePipelineState(residualLayerNorm)
                 encoder.setBuffer(moments, offset: 0, index: 0)
@@ -1799,7 +1833,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
 
         // Embed lookup + initial Self-Attn LN for layer 0
         do {
-            let enc = beginPass()
+            let enc = try beginPass()
             var embP = EmbedParams(B: UInt32(B), D: UInt32(D))
             enc.setComputePipelineState(model.q8Decoder?.embedding ?? kernels.decoderEmbedLookupF16)
             if model.q8Decoder != nil {
@@ -1838,7 +1872,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
 
             // Self-Attention with fused QKV bias (Prefill or Zero-Copy Beam-Tree)
             do {
-                let enc = beginPass()
+                let enc = try beginPass()
                 if isPrefill {
                     var saP = SelfAttnPrefillParams(
                         totalTokens: UInt32(B), nHeads: UInt32(nHeads), headDim: UInt32(headDim),
@@ -1881,7 +1915,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 finishPass(enc)
             }
 
-            residualProjectionAndLayerNorm(
+            try residualProjectionAndLayerNorm(
                 inner: D, input: decAttnOutBuf, weights: blk.selfOut, q5: q5?.selfOut,
                 projectionBias: blk.selfOut_B, lnWeights: blk.crossLnW, lnBias: blk.crossLnB
             )
@@ -1890,7 +1924,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
 
             // Pack-Fused 5-Beam Cross-Attention with fused Q bias (5x less Cross-KV DRAM traffic!)
             do {
-                let enc = beginPass()
+                let enc = try beginPass()
                 encodeCrossAttention(
                     enc, cache: crossKV, layer: layer, groups: numCrossGroups,
                     query: decCrossQBuf, output: decAttnOutBuf
@@ -1898,7 +1932,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 finishPass(enc)
             }
 
-            residualProjectionAndLayerNorm(
+            try residualProjectionAndLayerNorm(
                 inner: D, input: decAttnOutBuf, weights: blk.crossOut, q5: q5?.crossOut,
                 projectionBias: blk.crossOut_B, lnWeights: blk.mlpLnW, lnBias: blk.mlpLnB
             )
@@ -1909,7 +1943,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                 output: decMLPBuf, epilogue: .gelu, bias: blk.fc1_B
             )
             if sharedEncoder == nil || model.q8Decoder != nil {
-                let enc = beginPass()
+                let enc = try beginPass()
                 var mlpBP = BiasGeluParams(rows: UInt32(B), D: UInt32(4 * D))
                 enc.setComputePipelineState(kernels.addBiasGeluF16)
                 enc.setBuffer(decMLPBuf, offset: 0, index: 0)
@@ -1925,7 +1959,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             // FC2 residual feeds the next Self-LN or the final decoder LN.
             let nextLnW = (layer + 1 < hp.nTextLayer) ? model.decBlocks[layer + 1].selfLnW : model.decLnW
             let nextLnB = (layer + 1 < hp.nTextLayer) ? model.decBlocks[layer + 1].selfLnB : model.decLnB
-            residualProjectionAndLayerNorm(
+            try residualProjectionAndLayerNorm(
                 inner: 4 * D, input: decMLPBuf, weights: blk.fc2, q5: q5?.fc2,
                 projectionBias: blk.fc2_B, lnWeights: nextLnW, lnBias: nextLnB
             )
@@ -1964,14 +1998,14 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         let direct = model.q8Decoder != nil && (expandedDecoder.isEmpty || B <= 10)
         let encoder = direct ? cb.makeComputeCommandEncoder() : nil
         guard !direct || encoder != nil else { throw MetalWhisperError.metalUnavailable }
-        encodeDecoderBody(
+        try encodeDecoderBody(
             cb: cb, B: B, numCrossGroups: crossGroups.count, isPrefill: true, sharedEncoder: encoder
         )
         encoder?.endEncoding()
 
         if !logitRowIndices.isEmpty {
             let rowBytes = D * 2
-            let blit = cb.makeBlitCommandEncoder()!
+            let blit = try requireMetalEncoder(cb.makeBlitCommandEncoder())
             for (dstIdx, srcRow) in logitRowIndices.enumerated() {
                 blit.copy(
                     from: decNormBuf, sourceOffset: srcRow * rowBytes,
@@ -2032,7 +2066,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
 
         let submit = timing == nil ? 0 : CFAbsoluteTimeGetCurrent()
         command.commit()
-        let wait = timing == nil ? 0 : CFAbsoluteTimeGetCurrent()
+        let committed = timing == nil ? 0 : CFAbsoluteTimeGetCurrent()
         var aheadCpuMs: Double?
         if canPrepare, let next = commandQueue.makeCommandBuffer() {
             // Commands bind shared buffers. The next step fills their contents before submitting them.
@@ -2041,16 +2075,19 @@ public final class MetalWhisperEngine: @unchecked Sendable {
                     cb: next, B: B, numCrossGroups: numCrossGroups, backend: decoderBackend, runGPUFilterTopK: true
                 )
                 preparedDecoderStep = PreparedDecoderStep(rows: B, crossGroups: numCrossGroups, command: next)
-                if timing != nil { aheadCpuMs = (CFAbsoluteTimeGetCurrent() - wait) * 1_000 }
+                if timing != nil { aheadCpuMs = (CFAbsoluteTimeGetCurrent() - committed) * 1_000 }
             } catch {
                 // A future step can encode its commands normally.
             }
         }
+        let wait = timing == nil ? 0 : CFAbsoluteTimeGetCurrent()
         command.waitUntilCompleted()
+        let end = timing == nil ? 0 : CFAbsoluteTimeGetCurrent()
         if let err = command.error { throw err }
         timing?.recordDecodeStep(
-            command, rows: B, reused: reused, aheadCpuMs: aheadCpuMs,
-            start: start, submit: submit, wait: wait, end: CFAbsoluteTimeGetCurrent()
+            gpuSeconds: command.gpuEndTime - command.gpuStartTime,
+            rows: B, reused: reused, aheadCpuMs: aheadCpuMs,
+            start: start, submit: submit, committed: committed, wait: wait, end: end
         )
     }
 
@@ -2059,7 +2096,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
     ) throws {
         let directQ8 = backend == .auto && usesDirectQ8Decoder
         if !backend.hasTensorLayers && !directQ8 {
-            encodeDecoderBody(cb: cb, B: B, numCrossGroups: numCrossGroups, isPrefill: false)
+            try encodeDecoderBody(cb: cb, B: B, numCrossGroups: numCrossGroups, isPrefill: false)
             let useTensorHead = backend == .mpsTensorHead && B <= 48
             if !useTensorHead {
                 encodeDecoderLMHead(cb: cb, B: B)
@@ -2078,7 +2115,7 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             guard let encoder = cb.makeComputeCommandEncoder(dispatchType: .serial) else {
                 throw MetalWhisperError.metalUnavailable
             }
-            encodeDecoderBody(
+            try encodeDecoderBody(
                 cb: cb, B: B, numCrossGroups: numCrossGroups, isPrefill: false,
                 sharedEncoder: encoder, useQ5Layers: backend == .tensorQ5
             )
@@ -2187,7 +2224,12 @@ public final class MetalWhisperEngine: @unchecked Sendable {
         var completed: [BeamHyp] = []
         var stepsSinceFirstTopEOT = 0
         var rng = SplitMix64(seed: 0)
-        var prompted: (outcome: PackDecodeOutcome, languageID: Int, tokenCount: Int)?
+        enum PromptCheck {
+            case unchecked
+            case pending(PackDecodeOutcome, Int, Int)
+            case finished
+        }
+        var promptCheck: PromptCheck = .unchecked
         var originalOutcome: (outcome: PackDecodeOutcome, languageID: Int)?
 
         var temperature: Float { temperatures[temperatureIndex] }
@@ -2629,16 +2671,23 @@ public final class MetalWhisperEngine: @unchecked Sendable {
             if v.isFinite { sumExp += exp(Double(v * invT - maxScaled)) }
         }
         let u = rng.nextUnitDouble() * sumExp
+        return Self.selectSample(
+            logProbs: logProbs, count: count, invT: invT, maxScaled: maxScaled, threshold: u
+        )
+    }
+
+    // The caller has already established that at least one log probability is finite.
+    static func selectSample(
+        logProbs: UnsafePointer<Float>, count: Int, invT: Float, maxScaled: Float, threshold: Double
+    ) -> (Int, Float) {
         var cum: Double = 0
-        var chosen = model.tokenizer.specials.eot
+        var chosen = 0
         for i in 0..<count {
             let v = logProbs[i]
             if !v.isFinite { continue }
+            chosen = i
             cum += exp(Double(v * invT - maxScaled))
-            if cum >= u {
-                chosen = i
-                break
-            }
+            if cum >= threshold { break }
         }
         return (chosen, logProbs[chosen])
     }

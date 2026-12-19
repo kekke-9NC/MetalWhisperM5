@@ -156,12 +156,14 @@ final class WhisperDictionary {
         return isEcho(text) || Double(textTokens) < duration * 2.5
     }
 
-    func preferPrompted(_ text: String, tokens: Int, over retry: String, retryTokens: Int) -> Bool {
+    func preferPrompted(
+        _ text: String, tokens: Int, over retry: String, retryTokens: Int, retryPassesQuality: Bool = true
+    ) -> Bool {
         guard !text.isEmpty else { return false }
         // A longer list is not evidence of more speech. Require the retry
         // to corroborate every term before restoring dictionary-only text.
         if isEcho(text) { return Self.echoKey(text) == Self.echoKey(retry) }
-        return tokens >= retryTokens
+        return !retryPassesQuality || tokens >= retryTokens
     }
 
     func isEcho(_ text: String) -> Bool {

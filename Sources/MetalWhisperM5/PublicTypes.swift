@@ -15,11 +15,11 @@ public enum MetalWhisperError: LocalizedError, Sendable {
         case .metalUnavailable:
             "An Apple Metal GPU is unavailable."
         case .invalidModelHeader(let detail):
-            "Could not read the Whisper GGML model: \(detail)"
+            "Could not read the Whisper model: \(detail)"
         case .missingTensor(let name):
             "Required model tensor is missing: \(name)"
         case .unsupportedQuantization(let type, let name):
-            "Unsupported GGML tensor type \(type) for \(name)."
+            "Unsupported tensor type \(type) for \(name)."
         case .shaderCompilationFailed(let detail):
             "Metal shader compilation failed: \(detail)"
         case .bufferAllocationFailed(let name):
