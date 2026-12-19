@@ -6,12 +6,13 @@
 
 **Whisper large-v3 Q5_0の実測比較で最速（Apple M5 Pro）。** ビーム幅5で10分38秒の英語音声を **6.409秒（実時間の99.531倍速）** で文字起こししました。同じ音声・モデル・ビーム幅で、`whisper-cli` は50.925秒、`whisper-server` はモデル読み込み後の最初のリクエストに51.030秒かかりました。[実測結果と再現手順](Benchmarks/README.md)
 
-MetalWhisperM5は、Apple Silicon MacでWhisperの音声認識をローカル実行するSwiftライブラリとCLIです。GGMLモデルを直接読み込み、Metal、Metal Performance Shaders（MPS）、Accelerate、AVFoundationで推論します。Swift Packageの外部依存はありません。音声ファイルまたは16 kHzモノラルPCMから、文字起こしとタイムスタンプ付きのセグメント・トークンを取得できます。
+MetalWhisperM5は、Apple Silicon MacでWhisperの音声認識をローカル実行するSwiftライブラリとCLIです。GGML・GGUFモデルを直接読み込み、Metal、Metal Performance Shaders（MPS）、Accelerate、AVFoundationで推論します。Swift Packageの外部依存はありません。音声ファイルまたは16 kHzモノラルPCMから、文字起こしとタイムスタンプ付きのセグメント・トークンを取得できます。
 
 ## 動作環境
 
 - macOS 14以降のApple Silicon MacとMetal対応GPU。ビルドにはXcode 16以降、または対応するCommand Line Toolsが必要です。
 - Whisper用のGGML `.bin` モデル。F32、F16、Q5_0、Q8_0のテンソル形式に対応します。リリースの検証には別途取得する `ggml-large-v3-q5_0.bin` を使います。[whisper.cppのモデル配布元](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-large-v3-q5_0.bin)
+- GGUF v3では [whisper-large-v3-Q8_0.gguf](https://huggingface.co/handy-computer/whisper-large-v3-gguf/blob/main/whisper-large-v3-Q8_0.gguf) に対応します。GGMLと同じ `--model` で指定するとファイル先頭の識別子から形式を判定します。
 - Metal 4最適化には、Xcode 26以降でのビルド、実行環境のmacOS 26以降、M5世代などのApple10対応GPU、適合するモデル形状、実行時のシェーダーコンパイル成功が必要です。フォールバックはMPSとF16 Cross-KVを使い、macOS 14ではMetal 3.1、macOS 15以降ではMetal 3.2で動作します。M1〜M4およびmacOS 14〜15での動作は実験的で、該当環境での実機検証が残っています。
 
 ## クイックスタート
@@ -39,6 +40,7 @@ swift run -c release metal-whisper \
 | `--audio <path>` | 入力音声を指定します。 |
 | `--language <code>` | 既定は自動判定です。`en` や `ja` などの言語コードを指定できます。 |
 | `--prompt <text>` | デコード時の初期プロンプトを指定します。 |
+| `--dictionary <path>` | 専門用語や表記ゆれを定義したJSONまたはUTF-8テキストを指定します。 |
 | `--beam-size <1...5>` | ビーム幅を指定します。既定は5です。 |
 | `--backend auto\|cooperative\|mps` | エンコーダーを選択します。`mps` はデコーダーもMPSに設定します。既定は `auto` です。 |
 | `--cross-kv auto\|q8\|f16` | Cross-KVの格納形式を指定します。既定は `auto` です。 |
@@ -47,6 +49,22 @@ swift run -c release metal-whisper \
 | `--output <path>` | 指定先に結果を書き込みます。既定は標準出力です。 |
 | `--profile` | 各工程の処理時間と使用したバックエンドを `MetalWhisper profile {JSON}` の形式で標準エラー出力に出します。 |
 | `--help`、`--version` | ヘルプまたはバージョンを表示します。 |
+
+## 専門用語と表記ゆれ
+
+次の内容を `terms.json` に保存し、CLIに `--dictionary terms.json` を追加します。Swiftでは `let terms = try MetalWhisperDictionary.load(from: url)` で読み込み、`MetalWhisperDecodeOptions(dictionary: terms)` に渡します。
+
+```json
+{
+  "maxPromptTokens": 0,
+  "entries": [
+    {"term": "MetalWhisperM5", "aliases": ["Metal Whisper M5"]},
+    {"term": "GGUF", "boost": 1.2}
+  ]
+}
+```
+
+UTF-8テキストなら1行に1語、または `Metal Whisper M5 => MetalWhisperM5` と書けます。ファイルの上限は4 MiBです。この例では、短い発話の欠落を避けるために辞書のプロンプトを無効にし、候補の選択と別名の置換に辞書を使います。別名は認識後に置換されるため、通常の発話にも現れる表現を登録すると意図しない置換が起こります。置換を止めるには `enablePostReplacement` を `false` にします。辞書は既定で無効です。
 
 ## Swiftから使う
 
@@ -79,7 +97,7 @@ for segment in transcript.segments {
 ```
 
 - 同じエンジンを再利用すると、モデルのバッファとコンパイル済みのパイプラインを保持できます。モデル形状は `engine.modelParameters` で確認できます。
-- モノラルFloat32 PCMは `transcribe(samples16kHz:options:)` に渡せます。ファイルとPCMのどちらもモデルのウィンドウ幅（通常は30秒）で分割し、セグメントとトークンの時刻を元の音声の先頭からの秒数で返します。
+- モノラルFloat32 PCMは `transcribe(samples16kHz:options:)` に渡せます。ファイルとPCMのどちらも最大30秒のウィンドウに分割し、セグメントとトークンの時刻を元の音声の先頭からの秒数で返します。長い音声をGGUFモデルで処理する場合、境界付近で音量の小さい箇所を探して分割します。
 - 音声区間検出などで分割済みのウィンドウには `transcribeBatch(packs:options:)` を使います。`MetalWhisperPackInput` ごとにプロンプトとサンプル配列、またはサンプルを後から供給するクロージャーを指定でき、入力順で結果を受け取れます。時刻は各ウィンドウの先頭からの秒数です。
 - `MetalWhisperConfiguration` でバックエンド、Cross-KV、同時実行数、デコードの先行エンコード、プロファイルの有効化を設定します。`MetalWhisperDecodeOptions` は言語、プロンプト、ビーム探索、温度フォールバックを制御します。`MetalWhisperProfileReport` には推論で使用した経路と工程別の時間が入ります。
 
@@ -89,11 +107,26 @@ for segment in transcript.segments {
 - **Packed Q8 Cross-KV** は回転なしのキー・バリューをフレームとヘッドごとのスケールで格納します。同一音声のビームでCross-KVを共有します。
 - **Continuous Batching** は完了したウィンドウのKVスロットを回収し、待機中のウィンドウを投入してデコーダーを稼働させます。
 - **Decode-Ahead MPS** はGPUでデコード中に、CPUで次のコマンドバッファを準備します。次のバッチ形状が一致したときに再利用します。
-- **GGMLの直接読み込み** でローカルの重みをMetalバッファへ展開し、AccelerateでWhisperのログメル特徴量を計算します。
+- **GGML・GGUFの直接読み込み** でローカルの重みをMetalバッファへ展開し、AccelerateでWhisperのログメル特徴量を計算します。
 
 [アーキテクチャと数値精度の詳細（英語）](Docs/ARCHITECTURE.md)
 
 ## ベンチマーク
+
+### Whisper large-v3 Q8_0 GGUF
+
+M5 Pro、macOS 27.0.1で英語の音声を処理しました。各回、GPU使用率が0%になってからCLIを起動し、モデルの読み込みを含む経過時間を測りました。各測定値は3回の中央値です。MetalWhisperM5は既定のビーム幅5、`transcribe.cpp` は既定のgreedyデコードで開始します。WERは単語誤り率で、低いほど高精度です。
+
+| サンプル | MetalWhisperM5（秒） | transcribe.cpp（秒） | 速度比 | MetalWhisperM5 WER | transcribe.cpp WER |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| JFK (11 s) | 0.527 | 0.593 | 1.13× | 0% | 0% |
+| LibriVox (25 s) | 1.103 | 1.115 | 1.01× | 5.75% | 5.75% |
+| LibriVox (638 s) | 6.671 | 25.231 | 3.78× | 1.95% | 2.05% |
+| LibriVox (30 min) | 17.889 | 67.574 | 3.78× | 2.06% | 2.23% |
+
+25秒音声の差はわずか12ミリ秒です。長尺はどちらも18秒未満で処理しました。[測定手順・採点方法・メモリ使用量](Docs/ARCHITECTURE.md#reproducing-the-gguf-measurements)
+
+### GGML Q5_0 と whisper.cpp
 
 Swift CLIとwhisper.cppの実行ファイルを、同一モデル、英語音声、Beam 5で比較します。CLIの実行時間にはプロセス起動とモデル読み込みが含まれます。サーバーはモデル読み込み後の最初のHTTPリクエストを計測します。RT×は音声の長さを実行時間で割った値です。GPU稼働率とメモリはioregで取得したシステム全体の値です。RSSはプロセス単位で計測します。[計測方法と再現コマンド](Benchmarks/README.md)
 

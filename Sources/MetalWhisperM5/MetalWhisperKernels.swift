@@ -35,10 +35,26 @@ final class MetalWhisperKernels: @unchecked Sendable {
     let decoderCrossAttnPackFusedF16: MTLComputePipelineState
     let decoderCrossAttnPackFusedQ8: MTLComputePipelineState?
     let whisperLogitsFilterTopKF32: MTLComputePipelineState
+    private let filterLibrary: MTLLibrary
+
+    static func makeLogitsFilter(_ library: MTLLibrary, dictionary: Bool) throws -> MTLComputePipelineState {
+        let constants = MTLFunctionConstantValues()
+        var enabled = dictionary
+        constants.setConstantValue(&enabled, type: .bool, index: 2)
+        let function = try library.makeFunction(
+            name: "whisper_logits_filter_logsoftmax_topk_f32", constantValues: constants
+        )
+        return try library.device.makeComputePipelineState(function: function)
+    }
+
+    func makeDictionaryFilter() throws -> MTLComputePipelineState {
+        try Self.makeLogitsFilter(filterLibrary, dictionary: true)
+    }
 
     init(
         device: MTLDevice, enableTensorEncoder: Bool = true, enableCooperativeAttention: Bool = false,
-        crossKVFormat: MetalWhisperCrossKVFormat = .f16, enableRegisterAttention: Bool = true
+        crossKVFormat: MetalWhisperCrossKVFormat = .f16, enableRegisterAttention: Bool = true,
+        parallelCrossMerge: Bool = false
     ) throws {
         self.device = device
         let supportsOptimizations = Self.supportsApple10Optimizations(device: device)
@@ -48,7 +64,7 @@ final class MetalWhisperKernels: @unchecked Sendable {
         case .f16:
             crossKVSource = ""
         case .q8Packed:
-            crossKVSource = Self.packedQ8Source
+            crossKVSource = "#define MERGE_WIDTH \(parallelCrossMerge ? 5 : 1)\n" + Self.packedQ8Source
         default:
             crossKVSource = Self.quantizedCrossKVSource
         }
@@ -102,7 +118,8 @@ final class MetalWhisperKernels: @unchecked Sendable {
         self.decoderSelfAttnBeamTreeF16 = try makePSO("decoder_self_attn_beam_tree_f16")
         self.decoderSelfAttnPrefillF16 = try makePSO("decoder_self_attn_prefill_f16")
         self.decoderCrossAttnPackFusedF16 = try makePSO("decoder_cross_attn_pack_fused_f16")
-        self.whisperLogitsFilterTopKF32 = try makePSO("whisper_logits_filter_logsoftmax_topk_f32")
+        self.filterLibrary = library
+        self.whisperLogitsFilterTopKF32 = try Self.makeLogitsFilter(library, dictionary: false)
         if crossKVFormat == .q8Packed {
             splitCrossKVQ8 = try makePSO("split_cross_kv_q8_packed")
             decoderCrossAttnPackFusedQ8 = try makePSO("decoder_cross_attn_q8_packed")
@@ -564,26 +581,36 @@ final class MetalWhisperKernels: @unchecked Sendable {
                 m[b] = max(m[b], score);
             }
         }
+        // With enough scratch space, one SIMD group merges each beam.
+        // Keep the same accumulation order across all twelve partitions.
+        constexpr uint batch = MERGE_WIDTH == 1 ? 1 : Beams;
         #pragma clang loop unroll(full)
-        for (uint b = 0; b < Beams; ++b) {
-            if (d == 0) stats[part] = float2(m[b], l[b]);
-            values[part * 64 + d] = acc[b].x;
-            values[part * 64 + d + 16] = acc[b].y;
-            values[part * 64 + d + 32] = acc[b].z;
-            values[part * 64 + d + 48] = acc[b].w;
+        for (uint start = 0; start < Beams; start += batch) {
+            #pragma clang loop unroll(full)
+            for (uint i = 0; i < batch; ++i) {
+                const uint b = start + i;
+                const uint slot = i * Partitions + part;
+                if (d == 0) stats[slot] = float2(m[b], l[b]);
+                values[slot * 64 + d] = acc[b].x;
+                values[slot * 64 + d + 16] = acc[b].y;
+                values[slot * 64 + d + 32] = acc[b].z;
+                values[slot * 64 + d + 48] = acc[b].w;
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
+            if (sg < batch) {
+                const uint b = start + sg;
+                const uint base = sg * Partitions;
                 float maxScore = -INFINITY;
                 #pragma clang loop unroll(full)
-                for (uint p = 0; p < Partitions; ++p) maxScore = max(maxScore, stats[p].x);
+                for (uint p = 0; p < Partitions; ++p) maxScore = max(maxScore, stats[base + p].x);
                 float total = 0.0f;
                 float2 sums = float2(0.0f);
                 #pragma clang loop unroll(full)
                 for (uint p = 0; p < Partitions; ++p) {
-                    const float w = exp(stats[p].x - maxScore);
-                    total += stats[p].y * w;
-                    sums.x += values[p * 64 + lane] * w;
-                    sums.y += values[p * 64 + lane + 32] * w;
+                    const float w = exp(stats[base + p].x - maxScore);
+                    total += stats[base + p].y * w;
+                    sums.x += values[(base + p) * 64 + lane] * w;
+                    sums.y += values[(base + p) * 64 + lane + 32] * w;
                 }
                 const float inv = 1.0f / total;
                 const uint offset = pack.rows[b] * width + head * 64 + lane;
@@ -591,7 +618,7 @@ final class MetalWhisperKernels: @unchecked Sendable {
                 output[offset] = half(result.x);
                 output[offset + 32] = half(result.y);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if constexpr (batch < Beams) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 
@@ -603,8 +630,8 @@ final class MetalWhisperKernels: @unchecked Sendable {
         uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
         uint sg [[simdgroup_index_in_threadgroup]]
     ) {
-        threadgroup float2 stats[12];
-        threadgroup float values[12 * 64];
+        threadgroup float2 stats[12 * MERGE_WIDTH];
+        threadgroup float values[12 * 64 * MERGE_WIDTH];
         const PackCrossGroup pack = groups[group.y];
         #define BEAM_CASE(B) case B: cross_q8_half_simd<B>(Q, cache, scales, pack, output, params, bias, group.x, lane, sg, stats, values); break;
         switch (pack.count) {
@@ -1596,6 +1623,8 @@ final class MetalWhisperKernels: @unchecked Sendable {
         return false;
     }
 
+    constant bool dictionaryGate [[function_constant(2)]];
+
     kernel void whisper_logits_filter_logsoftmax_topk_f32(
         device float* logits [[buffer(0)]],              // [B, nVocab] in-place -> logProbs
         device const uchar* tokenMask [[buffer(1)]],     // [nVocab] bit0=special, bit1=nonSpeech
@@ -1604,6 +1633,7 @@ final class MetalWhisperKernels: @unchecked Sendable {
         device float* outTopKLogProbs [[buffer(4)]],     // [B, 8]
         constant LogitsFilterGlobal& g [[buffer(5)]],
         device uint* outBestRawTs [[buffer(6)]],         // [B] argmax raw timestamp token ID
+        device float* logAllowedMass [[buffer(7), function_constant(dictionaryGate)]],
         uint b [[threadgroup_position_in_grid]],
         uint tid [[thread_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]],
@@ -1620,6 +1650,8 @@ final class MetalWhisperKernels: @unchecked Sendable {
         // Pass 1: Apply mask & find globalMax, maxText, AND argmax raw timestamp logit!
         float locMax = -INFINITY;
         float locMaxText = -INFINITY;
+        threadgroup float rawMaxBuf[8];
+        float rawMax = -INFINITY;
         float locRawTsMax = -INFINITY;
         uint locRawTsIdx = g.tsBegin;
         for (uint i = tid; i < g.nVocab; i += 256) {
@@ -1629,17 +1661,21 @@ final class MetalWhisperKernels: @unchecked Sendable {
                 locRawTsIdx = i;
             }
             float v = tokenAllowed(i, r, tokenMask[i], g) ? rawV : -INFINITY;
-            row[i] = v;
+            // Preserve unmasked logits until the dictionary pass computes their partition sum.
+            if (dictionaryGate) rawMax = max(rawMax, rawV);
+            else row[i] = v;
             locMax = max(locMax, v);
             if (i < g.tsBegin) locMaxText = max(locMaxText, v);
         }
         locMax = simd_max(locMax);
         locMaxText = simd_max(locMaxText);
+        if (dictionaryGate) rawMax = simd_max(rawMax);
         float sgRawTsMax = simd_max(locRawTsMax);
         uint sgRawTsIdx = simd_min((locRawTsMax == sgRawTsMax && isfinite(locRawTsMax)) ? locRawTsIdx : 0xFFFFFFFFu);
         if (lane == 0) {
             sBuf0[sg] = locMax;
             sBuf1[sg] = locMaxText;
+            if (dictionaryGate) rawMaxBuf[sg] = rawMax;
             sBuf2[sg] = sgRawTsMax;
             sIdxBuf[sg] = sgRawTsIdx;
         }
@@ -1649,9 +1685,11 @@ final class MetalWhisperKernels: @unchecked Sendable {
             float mt = (lane < 8) ? sBuf1[lane] : -INFINITY;
             m = simd_max(m);
             mt = simd_max(mt);
+            if (dictionaryGate) rawMax = simd_max(lane < 8 ? rawMaxBuf[lane] : -INFINITY);
             if (lane == 0) {
                 sBuf0[0] = m;
                 sBuf1[0] = mt;
+                if (dictionaryGate) rawMaxBuf[0] = rawMax;
                 float bestTsV = -INFINITY;
                 uint bestTsI = g.tsBegin;
                 for (uint s = 0; s < 8; ++s) {
@@ -1670,9 +1708,16 @@ final class MetalWhisperKernels: @unchecked Sendable {
         // Pass 2: Compute sumAll and sumTs (for OpenAI Whisper tsLogProb > maxTextLogProb rule!)
         float locSumAll = 0.0f;
         float locSumTs = 0.0f;
+        float rawSum = 0.0f;
+        if (dictionaryGate) rawMax = rawMaxBuf[0];
         if (isfinite(globalMax)) {
             for (uint i = tid; i < g.nVocab; i += 256) {
                 float v = row[i];
+                if (dictionaryGate) {
+                    rawSum += exp(v - rawMax);
+                    if (!tokenAllowed(i, r, tokenMask[i], g)) v = -INFINITY;
+                    row[i] = v;
+                }
                 if (isfinite(v)) {
                     float e = exp(v - globalMax);
                     locSumAll += e;
@@ -1682,9 +1727,11 @@ final class MetalWhisperKernels: @unchecked Sendable {
         }
         locSumAll = simd_sum(locSumAll);
         locSumTs = simd_sum(locSumTs);
+        if (dictionaryGate) rawSum = simd_sum(rawSum);
         if (lane == 0) {
             sBuf0[sg] = locSumAll;
             sBuf1[sg] = locSumTs;
+            if (dictionaryGate) sBuf2[sg] = rawSum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0) {
@@ -1692,11 +1739,17 @@ final class MetalWhisperKernels: @unchecked Sendable {
             float st = (lane < 8) ? sBuf1[lane] : 0.0f;
             sa = simd_sum(sa);
             st = simd_sum(st);
+            if (dictionaryGate) rawSum = simd_sum(lane < 8 ? sBuf2[lane] : 0.0f);
             if (lane == 0) {
                 bool forceTs = (r.step0 == 0u) && (st > 0.0f) && ((globalMax + log(st)) > globalMaxText);
                 float logZ = isfinite(globalMax) ? (globalMax + log(max(forceTs ? st : sa, 1e-30f))) : 0.0f;
                 sBuf0[0] = logZ;
                 sBuf2[0] = forceTs ? 1.0f : 0.0f;
+                if (dictionaryGate) {
+                    // For allowed tokens, raw log p = filtered log p + log P(allowed).
+                    float delta = logZ - (rawMax + log(rawSum));
+                    logAllowedMass[b] = isfinite(delta) ? min(0.0f, delta) : -INFINITY;
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1709,7 +1762,7 @@ final class MetalWhisperKernels: @unchecked Sendable {
         for (uint k = 0; k < 8; ++k) { topV[k] = -INFINITY; topI[k] = 0u; }
 
         for (uint i = tid; i < g.nVocab; i += 256) {
-            float v = (forceTs && i < g.tsBegin) ? -INFINITY : row[i];
+            float v = ((forceTs && i < g.tsBegin) || (dictionaryGate && !isfinite(globalMax))) ? -INFINITY : row[i];
             float lp = isfinite(v) ? (v - logZ) : -INFINITY;
             row[i] = lp;
             if (lp > topV[7]) {

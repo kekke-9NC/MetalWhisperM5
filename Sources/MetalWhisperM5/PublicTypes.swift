@@ -66,6 +66,9 @@ public struct MetalWhisperConfiguration: Sendable {
     public var maxBatchPacks: Int?
     public var prepareDecoderAhead: Bool
     public var enableProfiling: Bool
+    /// With .auto, keep supported GGUF Q8_0 weights packed even for wide batches.
+    /// Falls back to MPS if direct decoding is unavailable. Ignored for explicit backends.
+    public var keepQ8DecoderPacked: Bool
 
     public init(
         encoderBackend: MetalWhisperEncoderBackend = .auto,
@@ -73,7 +76,8 @@ public struct MetalWhisperConfiguration: Sendable {
         crossKVFormat: MetalWhisperCrossKVFormat = .auto,
         maxBatchPacks: Int? = nil,
         prepareDecoderAhead: Bool = true,
-        enableProfiling: Bool = false
+        enableProfiling: Bool = false,
+        keepQ8DecoderPacked: Bool = false
     ) {
         self.encoderBackend = encoderBackend
         self.decoderBackend = decoderBackend
@@ -81,6 +85,7 @@ public struct MetalWhisperConfiguration: Sendable {
         self.maxBatchPacks = maxBatchPacks
         self.prepareDecoderAhead = prepareDecoderAhead
         self.enableProfiling = enableProfiling
+        self.keepQ8DecoderPacked = keepQ8DecoderPacked
     }
 }
 
@@ -148,6 +153,7 @@ public struct MetalWhisperDecodeOptions: Sendable {
     public var maxDecodeTokens: Int
     /// Prompt for the high-level APIs. Batch inputs carry their own per-pack prompts.
     public var initialPrompt: String
+    public var dictionary: MetalWhisperDictionary?
 
     public init(
         languageCode: String = "auto",
@@ -159,7 +165,8 @@ public struct MetalWhisperDecodeOptions: Sendable {
         maxInitialTimestamp: Double = 1.0,
         suppressNonSpeech: Bool = true,
         maxDecodeTokens: Int = 224,
-        initialPrompt: String = ""
+        initialPrompt: String = "",
+        dictionary: MetalWhisperDictionary? = nil
     ) {
         self.languageCode = languageCode
         self.beamSize = beamSize
@@ -170,6 +177,7 @@ public struct MetalWhisperDecodeOptions: Sendable {
         self.maxInitialTimestamp = maxInitialTimestamp
         self.suppressNonSpeech = suppressNonSpeech
         self.maxDecodeTokens = maxDecodeTokens
+        self.dictionary = dictionary
         self.initialPrompt = initialPrompt
     }
 }
@@ -265,6 +273,8 @@ public struct MetalWhisperProfileReport: Sendable, Codable {
     public let crossKVGpuMs: Double?
     public let prefillTotalMs: Double
     public let decoderBackend: MetalWhisperDecoderBackend
+    /// True when the decoder stayed packed throughout this call. Older reports omit this field.
+    public let usesDirectQ8Decoder: Bool?
     public let crossKVFormat: MetalWhisperCrossKVFormat
     public let maxBatchPacks: Int
     public let decodeStepTotalMs: Double
@@ -279,4 +289,96 @@ public struct MetalWhisperProfileReport: Sendable, Codable {
     public let decodeStepSubmitMs: Double
     public let decodeStepGpuWaitMs: Double
     public let decodeStepGpuMs: Double
+}
+
+public struct MetalWhisperDictionaryEntry: Sendable, Codable, Hashable {
+    public var term: String
+    public var aliases: [String]
+    /// Zero disables beam bias for this term while retaining prompt and replacement.
+    public var boost: Float?
+
+    public init(term: String, aliases: [String] = [], boost: Float? = nil) {
+        self.term = term
+        self.aliases = aliases
+        self.boost = boost
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            term: try values.decode(String.self, forKey: .term),
+            aliases: try values.decodeIfPresent([String].self, forKey: .aliases) ?? [],
+            boost: try values.decodeIfPresent(Float.self, forKey: .boost)
+        )
+    }
+}
+
+public struct MetalWhisperDictionary: Sendable, Codable, Hashable {
+    public var entries: [MetalWhisperDictionaryEntry]
+    public var defaultBoost: Float
+    public var minLogProbForBoost: Float
+    public var maxPromptTokens: Int
+    public var enablePostReplacement: Bool
+
+    public init(
+        entries: [MetalWhisperDictionaryEntry] = [], defaultBoost: Float = 1.5,
+        minLogProbForBoost: Float = -4, maxPromptTokens: Int = 96, enablePostReplacement: Bool = true
+    ) {
+        self.entries = entries
+        self.defaultBoost = defaultBoost
+        self.minLogProbForBoost = minLogProbForBoost
+        self.maxPromptTokens = maxPromptTokens
+        self.enablePostReplacement = enablePostReplacement
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(entries: try values.decode([MetalWhisperDictionaryEntry].self, forKey: .entries))
+        defaultBoost = try values.decodeIfPresent(Float.self, forKey: .defaultBoost) ?? defaultBoost
+        minLogProbForBoost = try values.decodeIfPresent(Float.self, forKey: .minLogProbForBoost) ?? minLogProbForBoost
+        maxPromptTokens = try values.decodeIfPresent(Int.self, forKey: .maxPromptTokens) ?? maxPromptTokens
+        enablePostReplacement = try values.decodeIfPresent(Bool.self, forKey: .enablePostReplacement) ?? enablePostReplacement
+    }
+
+    /// Accepts JSON objects, JSON entry arrays, or one UTF-8 term or "alias => term" per line.
+    /// Only regular local files up to 4 MiB are supported.
+    public static func load(from url: URL) throws -> Self {
+        let limit = 4 * 1024 * 1024
+        let file = url.resolvingSymlinksInPath()
+        guard file.isFileURL, try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw MetalWhisperError.invalidConfiguration("Expected a regular dictionary file")
+        }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var bytes = Data()
+        while let chunk = try handle.read(upToCount: 65536), !chunk.isEmpty {
+            guard bytes.count + chunk.count <= limit else {
+                throw MetalWhisperError.invalidConfiguration("Dictionary exceeds 4 MiB")
+            }
+            bytes.append(chunk)
+        }
+        guard var text = String(data: bytes, encoding: .utf8) else {
+            throw MetalWhisperError.invalidConfiguration("Expected a UTF-8 dictionary")
+        }
+        if text.first == "\u{FEFF}" { text.removeFirst() }
+        let first = text.first { !$0.isWhitespace }
+        if first == "[" || first == "{" || url.pathExtension.lowercased() == "json" {
+            let data = Data(text.utf8)
+            if first == "[" {
+                return Self(entries: try JSONDecoder().decode([MetalWhisperDictionaryEntry].self, from: data))
+            }
+            return try JSONDecoder().decode(Self.self, from: data)
+        }
+        var entries: [MetalWhisperDictionaryEntry] = []
+        for (index, line) in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            let parts = trimmed.components(separatedBy: "=>").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count <= 2, !parts.contains("") else {
+                throw MetalWhisperError.invalidConfiguration("Malformed dictionary line \(index + 1)")
+            }
+            entries.append(.init(term: parts.last!, aliases: Array(parts.dropLast())))
+        }
+        return Self(entries: entries)
+    }
 }

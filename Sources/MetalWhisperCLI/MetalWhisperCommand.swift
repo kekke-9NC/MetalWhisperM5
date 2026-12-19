@@ -6,11 +6,12 @@ enum MetalWhisperCommand {
     static let usage = """
     Usage: metal-whisper --model <path> --audio <path> [options]
 
-      --model <path>                    Whisper GGML .bin model
+      --model <path>                    Whisper GGML or GGUF model
                                        Defaults to METAL_WHISPER_MODEL_PATH
       --audio <path>                    WAV, M4A, MP3, FLAC, or another AVAudioFile format
       --language <code>                 Language code or auto (default)
       --prompt <text>                   Initial prompt for decoding
+      --dictionary <path>               JSON or UTF-8 terms (one term or alias => term per line)
       --beam-size <1...5>                Beam size (default: 5)
       --backend auto|cooperative|mps    Encoder backend (default: auto)
                                        mps also forces the MPS decoder
@@ -88,6 +89,7 @@ enum Arguments {
         guard !arguments.isEmpty else { return .help }
         var modelPath = environment["METAL_WHISPER_MODEL_PATH"]
         var audioPath: String?
+        var dictionaryURL: URL?
         var outputPath: String?
         var format: OutputFormat = .text
         var configuration = MetalWhisperConfiguration()
@@ -118,6 +120,10 @@ enum Arguments {
                 guard !options.languageCode.isEmpty else { throw Error("Expected a language code or auto.") }
             case "--prompt":
                 options.initialPrompt = try value(for: option, allowOptionPrefix: true)
+            case "--dictionary":
+                let path = try value(for: option)
+                guard !path.isEmpty else { throw Error("--dictionary expects a file path.") }
+                dictionaryURL = URL(fileURLWithPath: path)
             case "--beam-size":
                 guard let count = Int(try value(for: option)), (1...5).contains(count) else {
                     throw Error("--beam-size must be an integer between 1 and 5.")
@@ -172,12 +178,14 @@ enum Arguments {
         let outputURL = outputPath.map { URL(fileURLWithPath: $0) }
         if let outputURL {
             let destination = outputURL.standardizedFileURL.resolvingSymlinksInPath()
-            guard destination != modelURL.standardizedFileURL.resolvingSymlinksInPath(),
+            guard destination != dictionaryURL?.standardizedFileURL.resolvingSymlinksInPath(),
+                  destination != modelURL.standardizedFileURL.resolvingSymlinksInPath(),
                   destination != audioURL.standardizedFileURL.resolvingSymlinksInPath() else {
-                throw Error("--output must use a different file from the model and audio.")
+                throw Error("--output must use a different file from the input files.")
             }
         }
 
+        if let dictionaryURL { options.dictionary = try .load(from: dictionaryURL) }
         return .transcribe(Invocation(
             modelURL: modelURL, audioURL: audioURL, outputURL: outputURL, format: format,
             configuration: configuration, decodeOptions: options

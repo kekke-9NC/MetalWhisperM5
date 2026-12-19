@@ -57,6 +57,57 @@ enum AudioLoader {
         }
     }
 
+    // Leave room for the decoder to finish a phrase before the 30 s model limit.
+    // Each cut is shared by adjacent packs, so sample and timestamp offsets stay exact.
+    static func pauseAwareRanges(_ samples: [Float], samplesPerWindow: Int) throws -> [Range<Int>] {
+        guard samplesPerWindow == 30 * sampleRate, samples.count > samplesPerWindow else {
+            return chunkRanges(sampleCount: samples.count, samplesPerWindow: samplesPerWindow)
+        }
+
+        let hop = sampleRate / 50 // 20 ms, aligned to Whisper timestamp ticks
+        let radius = 8 // Compare 320 ms of energy centered on each potential cut.
+        var ranges: [Range<Int>] = []
+        var start = 0
+        while samples.count - start > samplesPerWindow {
+            try Task.checkCancellation()
+            // Search from 26 to 29.7 s, leaving at least five seconds for final speech.
+            let limit = min(start + samplesPerWindow - 15 * hop, samples.count - 5 * sampleRate)
+            let last = limit - limit % hop
+            let first = min(start + 26 * sampleRate, last - sampleRate)
+            let steps = (last - first) / hop
+            var energy: [Double] = []
+            energy.reserveCapacity(steps + 2 * radius)
+            for frame in -radius..<(steps + radius) {
+                let offset = first + frame * hop
+                var sum = 0.0
+                for sample in samples[offset..<(offset + hop)] {
+                    let value = Double(sample)
+                    sum += value * value
+                }
+                energy.append(sum)
+            }
+
+            // Keep the full window across digital silence to avoid extra silent packs.
+            var cut = start + samplesPerWindow
+            let end = samples.count - cut < 5 * sampleRate ? samples.count : cut
+            if energy.contains(where: { $0 > 0 }) || samples[last..<end].contains(where: { $0 != 0 }) {
+                var best = Double.infinity
+                for step in 0...steps {
+                    let score = energy[step..<(step + 2 * radius)].reduce(0, +)
+                    // Prefer later cuts on ties to keep batch sizes down.
+                    if score <= best {
+                        best = score
+                        cut = first + step * hop
+                    }
+                }
+            }
+            ranges.append(start..<cut)
+            start = cut
+        }
+        ranges.append(start..<samples.count)
+        return ranges
+    }
+
     // AVAudioConverter requests input synchronously. This state is local to one converter
     // and is inspected by the caller only after each conversion call returns.
     private final class ConverterInput: @unchecked Sendable {

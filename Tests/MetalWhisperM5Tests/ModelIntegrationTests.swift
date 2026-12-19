@@ -11,16 +11,8 @@ final class ModelIntegrationTests: XCTestCase {
 
     @MainActor
     func testPublicSpeechAutoFallbackBatchAndTimestamps() async throws {
-        let environment = ProcessInfo.processInfo.environment
-        let modelPath = environment["METAL_WHISPER_MODEL_PATH"] ?? ""
-        try XCTSkipIf(modelPath.isEmpty, "Set METAL_WHISPER_MODEL_PATH to a Whisper large-v3 Q5_0 GGML model")
-        _ = try requireMetalDevice()
-        let modelURL = URL(fileURLWithPath: modelPath)
-
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let (modelURL, audioURL, directory) = try await fixture()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let audioURL = try await Self.verifiedSample(environment: environment, temporaryDirectory: directory)
 
         let automatic = try MetalWhisperEngine(
             modelURL: modelURL, configuration: .init(maxBatchPacks: 2, enableProfiling: true)
@@ -69,6 +61,105 @@ final class ModelIntegrationTests: XCTestCase {
         XCTAssertTrue(long.segments.contains { $0.start >= 30 && $0.end <= 41.001 })
         XCTAssertTrue(long.tokens.contains { $0.start >= 30 })
         XCTAssertEqual(long.segments.map(\.start), long.segments.map(\.start).sorted())
+    }
+
+    @MainActor
+    func testDictionarySpeechSilenceAndFallback() async throws {
+        let (modelURL, audioURL, directory) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let samples = try AudioLoader.load16kHzMono(from: audioURL)
+        let engine = try MetalWhisperEngine(modelURL: modelURL, configuration: .init(maxBatchPacks: 2))
+        var options = MetalWhisperDecodeOptions(languageCode: "en", temperatureSchedule: [0])
+        let baseline = try engine.transcribe(samples16kHz: samples, options: options)
+        XCTAssertTrue(baseline.text.lowercased().contains("your country"), baseline.text)
+        XCTAssertFalse(baseline.tokens.isEmpty)
+
+        options.dictionary = .init()
+        let empty = try engine.transcribe(samples16kHz: samples, options: options)
+        XCTAssertEqual(Array(empty.text.utf8), Array(baseline.text.utf8))
+        XCTAssertEqual(empty.tokens, baseline.tokens)
+        XCTAssertEqual(empty.segments, baseline.segments)
+
+        // Check the common stem too, in case the decoder drops or splits the numeric suffix.
+        let entries = (0..<300).map { MetalWhisperDictionaryEntry(term: "QuasarLab\($0)") }
+        options.dictionary = .init(entries: entries)
+        let speech = try engine.transcribe(samples16kHz: samples, options: options)
+        XCTAssertTrue(speech.text.lowercased().contains("ask not"), speech.text)
+        XCTAssertFalse(speech.text.lowercased().contains("quasar"), speech.text)
+        let silence = try engine.transcribe(samples16kHz: [Float](repeating: 0, count: samples.count), options: options)
+        XCTAssertFalse(silence.text.lowercased().contains("quasar"), silence.text)
+        XCTAssertFalse(silence.segments.contains { $0.text.lowercased().contains("quasar") })
+
+        // Isolate post-processing from any changes to beam selection.
+        options.dictionary = .init(entries: [.init(term: "COUNTRY", aliases: ["country"], boost: 0)], maxPromptTokens: 0)
+        let normalized = try engine.transcribe(samples16kHz: samples, options: options)
+        XCTAssertTrue(normalized.text.contains("your COUNTRY"), normalized.text)
+        XCTAssertTrue(normalized.segments.contains { $0.text.contains("COUNTRY") })
+        XCTAssertTrue(normalized.tokens.contains { $0.text.contains("COUNTRY") })
+        for segment in normalized.segments {
+            XCTAssertEqual(segment.tokens.map(\.text).joined(), segment.text)
+        }
+        XCTAssertEqual(normalized.segments.map(\.start), baseline.segments.map(\.start))
+        XCTAssertEqual(normalized.segments.map(\.end), baseline.segments.map(\.end))
+
+        // Force a temperature retry, then reuse both slots for new packs.
+        options.temperatureSchedule = [0, 0.01]
+        options.compressionRatioThreshold = 0
+        options.dictionary = .init(entries: [.init(term: "country")], maxPromptTokens: 0)
+        let full = MetalWhisperPackInput(samples: samples, durationSeconds: 11)
+        let retried = try engine.transcribeBatch(packs: Array(repeating: full, count: 4), options: options)
+        XCTAssertEqual(retried.count, 4)
+        for pack in retried {
+            XCTAssertEqual(pack.temperatureUsed, 0.01)
+            XCTAssertTrue(pack.text.lowercased().contains("your country"), pack.text)
+        }
+
+        options = .init(languageCode: "en", temperatureSchedule: [0])
+        let reset = try engine.transcribe(samples16kHz: samples, options: options)
+        XCTAssertEqual(reset.text, baseline.text)
+        XCTAssertEqual(reset.tokens, baseline.tokens)
+    }
+
+    @MainActor
+    func testDictionaryThirtyMinuteBatchReuse() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["METAL_WHISPER_TEST_30_MINUTES"] == "1",
+                          "Set METAL_WHISPER_TEST_30_MINUTES=1 to exercise 60 consecutive windows")
+        let (modelURL, audioURL, directory) = try await fixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let samples = try AudioLoader.load16kHzMono(from: audioURL)
+        let window = samples + [Float](repeating: 0, count: 480_000 - samples.count)
+        let engine = try MetalWhisperEngine(
+            modelURL: modelURL, configuration: .init(maxBatchPacks: 2)
+        )
+        let options = MetalWhisperDecodeOptions(
+            languageCode: "en", temperatureSchedule: [0], dictionary: .init(entries: [.init(term: "country")])
+        )
+        let pack = MetalWhisperPackInput(samples: window, durationSeconds: 30)
+        let results = try engine.transcribeBatch(packs: Array(repeating: pack, count: 60), options: options)
+        XCTAssertEqual(results.count, 60)
+        for (index, result) in results.enumerated() {
+            let text = result.text.lowercased()
+            XCTAssertEqual(text.components(separatedBy: "ask not").count, 2, "Window \(index) \(text)")
+            XCTAssertTrue(text.contains("for your country"), "Window \(index) \(text)")
+        }
+    }
+
+    @MainActor
+    private func fixture() async throws -> (URL, URL, URL) {
+        let environment = ProcessInfo.processInfo.environment
+        let modelPath = environment["METAL_WHISPER_MODEL_PATH"] ?? ""
+        try XCTSkipIf(modelPath.isEmpty, "Set METAL_WHISPER_MODEL_PATH to a large-v3 GGML or GGUF model")
+        _ = try requireMetalDevice()
+        let modelURL = URL(fileURLWithPath: modelPath)
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        do {
+            return (modelURL, try await Self.verifiedSample(environment: environment, temporaryDirectory: directory), directory)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
     }
 
     private static func words(in text: String) -> [Substring] {

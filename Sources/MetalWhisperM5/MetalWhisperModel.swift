@@ -77,11 +77,11 @@ struct WhisperSpecialTokens: Sendable {
 }
 
 /// Exact Whisper byte-level vocabulary decoder and longest-match prompt encoder
-/// backed directly by the vocabulary embedded in the GGML `.bin` file.
+/// backed directly by the vocabulary embedded in the model file.
 final class WhisperVocabTokenizer: @unchecked Sendable {
     let tokenBytes: [[UInt8]]
     let specials: WhisperSpecialTokens
-    private let byteLookup: [[UInt8]: Int]
+    let byteLookup: [[UInt8]: Int]
     private let maxTokenLength: Int
 
     init(tokenBytes: [[UInt8]], nVocab: Int) {
@@ -156,7 +156,7 @@ final class WhisperLogMelExtractor: @unchecked Sendable {
     let frameCount: Int
     var samplesPerWindow: Int { frameCount * Self.hopLength }
     private let melFiltersT: [Float] // [201, nMels] pre-transposed for vDSP_mmul
-    private let hannWindow: [Float]  // [400]
+    let hannWindow: [Float]  // [400]
     private let cosTableT: [Float]   // [400, 201] pre-transposed for vDSP_mmul
     private let sinTableT: [Float]   // [400, 201]
 
@@ -292,31 +292,29 @@ struct EncoderBlockWeights: @unchecked Sendable {
     let fc2B_F32: MTLBuffer  // F32 [D]
 }
 
-/// Decoder weights pre-dequantized bit-exactly to F16 in Unified Memory so
-/// Apple M5 Pro's hardware `MPSMatrixMultiplication` runs at ~286 GB/s across
-/// B = 5..40 simultaneous beams (8x-15x faster than scalar Q5_0 dequant!).
+/// Decoder matrices use F16 or split Q8_0. Cross-KV runs in the encoder and stays F16.
 struct DecoderBlockWeights: @unchecked Sendable {
     let selfLnW: MTLBuffer     // F32 [D]
     let selfLnB: MTLBuffer     // F32 [D]
-    let selfQKV_F16: MTLBuffer // F16 [3D, D] fused Q, K, V
+    let selfQKV: DecoderMatrix // [3D, D] fused Q, K, V
     let selfQKV_B: MTLBuffer   // F32 [3D] (K bias = 0)
-    let selfOut_F16: MTLBuffer // F16 [D, D]
+    let selfOut: DecoderMatrix // [D, D]
     let selfOut_B: MTLBuffer   // F32 [D]
 
     let crossLnW: MTLBuffer    // F32 [D]
     let crossLnB: MTLBuffer    // F32 [D]
-    let crossQ_F16: MTLBuffer  // F16 [D, D]
+    let crossQ: DecoderMatrix  // [D, D]
     let crossQ_B: MTLBuffer    // F32 [D]
     let crossKV_F16: MTLBuffer // F16 [2D, D]
     let crossKV_B: MTLBuffer   // F32 [2D] (K bias = 0, V bias = v.bias)
-    let crossOut_F16: MTLBuffer // F16 [D, D]
+    let crossOut: DecoderMatrix // [D, D]
     let crossOut_B: MTLBuffer  // F32 [D]
 
     let mlpLnW: MTLBuffer      // F32 [D]
     let mlpLnB: MTLBuffer      // F32 [D]
-    let fc1_F16: MTLBuffer     // F16 [4D, D]
+    let fc1: DecoderMatrix     // [4D, D]
     let fc1_B: MTLBuffer       // F32 [4D]
-    let fc2_F16: MTLBuffer     // F16 [D, 4D]
+    let fc2: DecoderMatrix     // [D, 4D]
     let fc2_B: MTLBuffer       // F32 [D]
 }
 
@@ -335,14 +333,14 @@ struct MetalWhisperQ5DecoderBlock: @unchecked Sendable {
     let fc2: MetalWhisperQ5Weights
 }
 
-private struct RawTensorSlice: Sendable {
+struct RawTensorSlice: Sendable {
     let name: String
     let dims: [Int]
     let ftype: Int32
     let offset: Int
 }
 
-private final class GGMLTensorReader: @unchecked Sendable {
+final class GGMLTensorReader: @unchecked Sendable {
     let fileData: Data
     let table: [String: RawTensorSlice]
     let device: MTLDevice
@@ -530,11 +528,13 @@ private final class GGMLTensorReader: @unchecked Sendable {
             case 6:
                 MetalWhisperModel.dequantizeQ5_0ToF16(src: srcBase, dst: dst, count: count)
             case 8:
-                var tmp = [Float](repeating: 0, count: count)
-                tmp.withUnsafeMutableBufferPointer { ptr in
-                    MetalWhisperModel.dequantizeQ8_0ToF32(src: srcBase, dst: ptr.baseAddress!, count: count)
+                for block in 0..<(count / 32) {
+                    let base = srcBase.advanced(by: block * 34)
+                    let scale = base.loadUnaligned(as: Float16.self)
+                    for lane in 0..<32 {
+                        dst[block * 32 + lane] = Float16(base.load(fromByteOffset: 2 + lane, as: Int8.self)) * scale
+                    }
                 }
-                for i in 0..<count { dst[i] = Float16(tmp[i]) }
             default:
                 break
             }
@@ -542,7 +542,7 @@ private final class GGMLTensorReader: @unchecked Sendable {
     }
 }
 
-private final class ParallelCollector<T>: @unchecked Sendable {
+final class ParallelCollector<T>: @unchecked Sendable {
     private let lock = NSLock()
     var items: [T?]
     var firstError: Error?
@@ -582,7 +582,8 @@ final class MetalWhisperModel: @unchecked Sendable {
     let encLnPostB: MTLBuffer    // [D]
 
     // Decoder embeddings, blocks & tied LM head
-    let decTokenEmb_F16: MTLBuffer // [nVocab, D] F16 (shared by embedding lookup & MPS-16 LM Head!)
+    let decTokenEmb: DecoderMatrix // [nVocab, D], tied LM head
+    let q8Decoder: Q8Decoder?
     let decPosEmb_F32: MTLBuffer   // [448, D] F32
     let decBlocks: [DecoderBlockWeights]
     let decLnW: MTLBuffer          // [D]
@@ -590,9 +591,17 @@ final class MetalWhisperModel: @unchecked Sendable {
     let decQ5Head: MetalWhisperQ5Weights?
     let decQ5Blocks: [MetalWhisperQ5DecoderBlock]
 
-    init(modelURL: URL, device: MTLDevice, loadQ5Head: Bool = false, loadQ5Decoder: Bool = false) throws {
-        self.device = device
-        let fileData = try Data(contentsOf: modelURL, options: .mappedIfSafe)
+    let isGGUF: Bool
+
+    struct ModelIndex {
+        let hparams: WhisperHParams
+        let melFilters: [Float]
+        let tokenBytes: [[UInt8]]
+        let table: [String: RawTensorSlice]
+        let window: [Float]?
+    }
+
+    static func readIndex(_ fileData: Data) throws -> ModelIndex {
         let totalSize = fileData.count
         guard totalSize > 64 else {
             throw MetalWhisperError.invalidModelHeader("file too small")
@@ -610,6 +619,9 @@ final class MetalWhisperModel: @unchecked Sendable {
         }
 
         let magic = try readUInt32()
+        if magic == 0x46554747 {
+            return try GGUFTensorReader.read(fileData)
+        }
         guard magic == 0x67676d6c else {
             throw MetalWhisperError.invalidModelHeader("bad magic \(String(format: "0x%08x", magic))")
         }
@@ -637,7 +649,6 @@ final class MetalWhisperModel: @unchecked Sendable {
               [80, 128].contains(hp.nMels) else {
             throw MetalWhisperError.invalidModelHeader("unsupported Whisper model dimensions")
         }
-        self.hparams = hp
 
         // Mel filter bank [n_mel, n_fft]
         let filterRows = Int(try readInt32())
@@ -657,7 +668,6 @@ final class MetalWhisperModel: @unchecked Sendable {
             }
         }
         cursor += filterCount * 4
-        self.melExtractor = WhisperLogMelExtractor(nMels: filterRows, melFilters: melFilters, frameCount: hp.nAudioCtx * 2)
 
         // Vocabulary
         let vocabCount = Int(try readInt32())
@@ -681,7 +691,6 @@ final class MetalWhisperModel: @unchecked Sendable {
                 cursor += len
             }
         }
-        self.tokenizer = WhisperVocabTokenizer(tokenBytes: tokenBytes, nVocab: hp.nVocab)
 
         // Index all tensors (zero-copy over mmap)
         var table: [String: RawTensorSlice] = [:]
@@ -736,6 +745,30 @@ final class MetalWhisperModel: @unchecked Sendable {
             cursor += byteCount
         }
 
+        return ModelIndex(hparams: hp, melFilters: melFilters, tokenBytes: tokenBytes, table: table, window: nil)
+    }
+
+    init(
+        modelURL: URL, device: MTLDevice, loadQ5Head: Bool = false, loadQ5Decoder: Bool = false,
+        loadQ8Decoder: Bool = false, prepareGGUF: (@Sendable (WhisperHParams, MTLDevice) throws -> Void)? = nil
+    ) throws {
+        self.device = device
+        let fileData = try Data(contentsOf: modelURL, options: .mappedIfSafe)
+        let index = try Self.readIndex(fileData)
+        let hp = index.hparams
+        let table = index.table
+        self.hparams = hp
+        self.isGGUF = index.window != nil
+        self.tokenizer = WhisperVocabTokenizer(tokenBytes: index.tokenBytes, nVocab: hp.nVocab)
+        self.melExtractor = WhisperLogMelExtractor(
+            nMels: hp.nMels, melFilters: index.melFilters, frameCount: hp.nAudioCtx * 2
+        )
+        if let window = index.window {
+            guard zip(window, melExtractor.hannWindow).allSatisfy({ abs($0 - $1) < 1e-5 }) else {
+                throw MetalWhisperError.invalidModelHeader("unsupported frontend window")
+            }
+        }
+
         let reader = GGMLTensorReader(fileData: fileData, table: table, device: device)
         let d = hp.nAudioState
 
@@ -747,7 +780,10 @@ final class MetalWhisperModel: @unchecked Sendable {
         self.encLnPostW = try reader.makeF32Buffer("encoder.ln_post.weight", shape: [d])
         self.encLnPostB = try reader.makeF32Buffer("encoder.ln_post.bias", shape: [d])
 
-        self.decTokenEmb_F16 = try reader.makeF16Buffer("decoder.token_embedding.weight", shape: [d, hp.nVocab])
+        let direct = loadQ8Decoder && isGGUF && d.isMultiple(of: 256)
+        self.q8Decoder = direct ? try? Q8Decoder(device: device) : nil
+        let useQ8 = q8Decoder != nil
+        self.decTokenEmb = try reader.decoderMatrix(["decoder.token_embedding.weight"], shape: [d, hp.nVocab], q8: useQ8)
         if (loadQ5Head || loadQ5Decoder), hp.nTextState.isMultiple(of: 64),
            table["decoder.token_embedding.weight"]?.ftype == 6 {
             self.decQ5Head = try? reader.makeQ5Weights(["decoder.token_embedding.weight"])
@@ -772,7 +808,15 @@ final class MetalWhisperModel: @unchecked Sendable {
         let totalLayers = hp.nAudioLayer + hp.nTextLayer
         let nEnc = hp.nAudioLayer
 
-        DispatchQueue.concurrentPerform(iterations: totalLayers) { idx in
+        // Compile GGUF pipelines alongside independent layer conversions.
+        // concurrentPerform joins all workers before the engine reads their results.
+        let offset = isGGUF && prepareGGUF != nil ? 1 : 0
+        DispatchQueue.concurrentPerform(iterations: totalLayers + offset) { iteration in
+            let idx = iteration - offset
+            if idx < 0 {
+                do { try prepareGGUF?(hp, reader.device) } catch { encCollector.recordError(error) }
+                return
+            }
             do {
                 if idx < nEnc {
                     let p = "encoder.blocks.\(idx)"
@@ -804,28 +848,28 @@ final class MetalWhisperModel: @unchecked Sendable {
                     let block = DecoderBlockWeights(
                         selfLnW: try reader.makeF32Buffer("\(p).attn_ln.weight", shape: [d]),
                         selfLnB: try reader.makeF32Buffer("\(p).attn_ln.bias", shape: [d]),
-                        selfQKV_F16: try reader.makeConcatF16Buffer(selfQKV, shape: [d, d]),
+                        selfQKV: try reader.decoderMatrix(selfQKV, shape: [d, d], q8: useQ8),
                         selfQKV_B: try reader.makeConcatQKVBiasF32(
                             qName: "\(p).attn.query.bias", d: d, vName: "\(p).attn.value.bias"
                         ),
-                        selfOut_F16: try reader.makeF16Buffer("\(p).attn.out.weight", shape: [d, d]),
+                        selfOut: try reader.decoderMatrix(["\(p).attn.out.weight"], shape: [d, d], q8: useQ8),
                         selfOut_B: try reader.makeF32Buffer("\(p).attn.out.bias", shape: [d]),
                         crossLnW: try reader.makeF32Buffer("\(p).cross_attn_ln.weight", shape: [d]),
                         crossLnB: try reader.makeF32Buffer("\(p).cross_attn_ln.bias", shape: [d]),
-                        crossQ_F16: try reader.makeF16Buffer("\(p).cross_attn.query.weight", shape: [d, d]),
+                        crossQ: try reader.decoderMatrix(["\(p).cross_attn.query.weight"], shape: [d, d], q8: useQ8),
                         crossQ_B: try reader.makeF32Buffer("\(p).cross_attn.query.bias", shape: [d]),
                         crossKV_F16: try reader.makeConcatF16Buffer([
                             "\(p).cross_attn.key.weight",
                             "\(p).cross_attn.value.weight"
                         ], shape: [d, d]),
                         crossKV_B: try reader.makeConcatKVBiasF32(d: d, vName: "\(p).cross_attn.value.bias"),
-                        crossOut_F16: try reader.makeF16Buffer("\(p).cross_attn.out.weight", shape: [d, d]),
+                        crossOut: try reader.decoderMatrix(["\(p).cross_attn.out.weight"], shape: [d, d], q8: useQ8),
                         crossOut_B: try reader.makeF32Buffer("\(p).cross_attn.out.bias", shape: [d]),
                         mlpLnW: try reader.makeF32Buffer("\(p).mlp_ln.weight", shape: [d]),
                         mlpLnB: try reader.makeF32Buffer("\(p).mlp_ln.bias", shape: [d]),
-                        fc1_F16: try reader.makeF16Buffer("\(p).mlp.0.weight", shape: [d, 4 * d]),
+                        fc1: try reader.decoderMatrix(["\(p).mlp.0.weight"], shape: [d, 4 * d], q8: useQ8),
                         fc1_B: try reader.makeF32Buffer("\(p).mlp.0.bias", shape: [4 * d]),
-                        fc2_F16: try reader.makeF16Buffer("\(p).mlp.2.weight", shape: [4 * d, d]),
+                        fc2: try reader.decoderMatrix(["\(p).mlp.2.weight"], shape: [4 * d, d], q8: useQ8),
                         fc2_B: try reader.makeF32Buffer("\(p).mlp.2.bias", shape: [d])
                     )
                     decCollector.set(layer, block)
